@@ -1,0 +1,555 @@
+import { authFetch } from '../../lib/supabase.ts';
+
+export interface ApiErrorShape {
+  code: string;
+  message: string;
+  correlation_id: string;
+}
+
+export class ForgeCoreApiError extends Error {
+  readonly code: string;
+  readonly correlationId: string;
+  readonly status: number;
+
+  constructor(status: number, payload: ApiErrorShape) {
+    super(payload.message);
+    this.status = status;
+    this.code = payload.code;
+    this.correlationId = payload.correlation_id;
+  }
+}
+
+export interface MembershipSummary {
+  membershipId: number;
+  status: string;
+  organizationId: number;
+  organizationName: string;
+  organizationSlug: string;
+  appProfile: string;
+  settingsJson: Record<string, unknown>;
+  roles: string[];
+  permissions: string[];
+}
+
+export interface MeResponse {
+  user: {
+    id: number;
+    uid: string;
+    email: string;
+    displayName: string;
+    createdAt: string;
+  };
+  memberships: MembershipSummary[];
+  correlation_id: string;
+}
+
+export interface OrganizationMember {
+  id: number;
+  status: string;
+  createdAt: string;
+  userId: number;
+  uid: string;
+  email: string;
+  displayName: string;
+  roles: { id: number; key: string; name: string }[];
+}
+
+export interface RoleDefinition {
+  id: number;
+  organizationId: number | null;
+  key: string;
+  name: string;
+  description: string;
+  permissions: PermissionDefinition[];
+}
+
+export interface PermissionDefinition {
+  id: number;
+  key: string;
+  scope: string;
+  description: string;
+}
+
+export interface TenantModule {
+  id: number;
+  organizationId: number;
+  moduleKey: string;
+  enabled: boolean;
+  configJson: Record<string, unknown>;
+  updatedAt: string;
+}
+
+export interface TenantRecord {
+  id: number;
+  organizationId: number;
+  moduleKey: string;
+  title: string;
+  status: string;
+  dataJson: Record<string, unknown>;
+  createdByUid: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AuditLogEntry {
+  id: number;
+  organizationId: number;
+  actorUserId: number | null;
+  actorEmail: string;
+  action: string;
+  resourceType: string;
+  resourceId: string;
+  correlationId: string;
+  metadataJson: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface OutboxEventEntry {
+  id: number;
+  eventId: string;
+  organizationId: number;
+  eventType: string;
+  version: string;
+  correlationId: string;
+  payloadJson: Record<string, unknown>;
+  status: string;
+  attempts: number;
+  lastError: string | null;
+  createdAt: string;
+  processedAt: string | null;
+}
+
+export interface NotificationEntry {
+  id: number;
+  organizationId: number;
+  channel: string;
+  recipient: string;
+  subject: string;
+  body: string;
+  status: string;
+  correlationId: string;
+  createdAt: string;
+}
+
+export interface IntegrationEntry {
+  id: number;
+  organizationId: number;
+  adapterKey: string;
+  endpoint: string;
+  status: string;
+  attempts: number;
+  lastOutcome: string;
+  correlationId: string;
+  createdAt: string;
+}
+
+export interface TenantApiKey {
+  id: number;
+  organizationId: number;
+  name: string;
+  keyPrefix: string;
+  permissions: string[];
+  createdByUid: string;
+  lastUsedAt: string | null;
+  revokedAt: string | null;
+  createdAt: string;
+}
+
+export interface SecurityCheckResult {
+  passed: boolean;
+  checks: {
+    id: string;
+    name: string;
+    passed: boolean;
+    detail: string;
+  }[];
+  correlation_id: string;
+}
+
+export class ForgeCoreClient {
+  private organizationId: number | null = null;
+
+  setOrganizationId(orgId: number | null): void {
+    this.organizationId = orgId;
+  }
+
+  private async request<T>(
+    path: string,
+    options: RequestInit = {},
+    requireTenant = true,
+  ): Promise<T> {
+    const headers = new Headers(options.headers);
+    if (requireTenant && this.organizationId) {
+      headers.set('X-Organization-Id', String(this.organizationId));
+    }
+
+    const method = (options.method ?? 'GET').toUpperCase();
+    const executeFetch = async () => {
+      const response = await authFetch(`/api/v1${path}`, {
+        ...options,
+        headers,
+      });
+      const text = await response.text();
+      let parsed: Record<string, unknown> | null = null;
+      try {
+        parsed = text ? (JSON.parse(text) as Record<string, unknown>) : null;
+      } catch {
+        parsed = null;
+      }
+      return { response, parsed };
+    };
+
+    let { response: res, parsed: data } = await executeFetch();
+
+    const retryDelays = [600, 1400];
+    for (const delayMs of retryDelays) {
+      if (
+        method === 'GET' &&
+        !data &&
+        (res.status === 403 || res.status === 502 || res.status === 503 || res.status === 504)
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        ({ response: res, parsed: data } = await executeFetch());
+      } else {
+        break;
+      }
+    }
+
+    if (!res.ok) {
+      const apiErr = (data as { error?: ApiErrorShape } | null)?.error;
+      const err: ApiErrorShape = apiErr ?? {
+        code: !data ? (res.status === 403 ? 'PROXY_FORBIDDEN' : 'UPSTREAM_UNAVAILABLE') : 'HTTP_ERROR',
+        message: !data
+          ? res.status === 403
+            ? 'Preview proxy denied the request (HTTP 403). Your browser preview session may have expired — reload the page or re-open the app preview URL.'
+            : `Server is starting up or temporarily unavailable (HTTP ${res.status}). Please retry in a moment.`
+          : `Request failed with status ${res.status}`,
+        correlation_id: res.headers.get('X-Correlation-Id') ?? 'unknown',
+      };
+      throw new ForgeCoreApiError(res.status, err);
+    }
+
+    if (!data) {
+      throw new ForgeCoreApiError(res.status, {
+        code: 'INVALID_RESPONSE',
+        message: 'Received a non-JSON response from the server. Please refresh and try again.',
+        correlation_id: res.headers.get('X-Correlation-Id') ?? 'unknown',
+      });
+    }
+
+    return data as T;
+  }
+
+  getMe(): Promise<MeResponse> {
+    return this.request<MeResponse>('/me', {}, false);
+  }
+
+  updateProfile(displayName: string) {
+    return this.request<{ user: MeResponse['user'] }>(
+      '/me',
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ displayName }),
+      },
+      false,
+    );
+  }
+
+  createOrganization(payload: { name: string; appProfile: string }) {
+    return this.request<{ organization: { id: number; name: string; slug: string; appProfile: string } }>(
+      '/organizations',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      false,
+    );
+  }
+
+  updateOrganization(payload: {
+    name?: string;
+    appProfile?: string;
+    quotas?: { maxMembers: number; maxRecords: number; maxApiKeys: number };
+  }) {
+    return this.request('/tenants/organization', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  getMemberships(): Promise<{ memberships: OrganizationMember[] }> {
+    return this.request('/tenants/memberships');
+  }
+
+  inviteMember(payload: { email: string; displayName?: string; roleId?: number }) {
+    return this.request('/tenants/memberships', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  updateMembershipStatus(membershipId: number, status: 'active' | 'invited' | 'suspended') {
+    return this.request(`/tenants/memberships/${membershipId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    });
+  }
+
+  updateMembershipRoles(membershipId: number, roleIds: number[]) {
+    return this.request(`/tenants/memberships/${membershipId}/roles`, {
+      method: 'PUT',
+      body: JSON.stringify({ roleIds }),
+    });
+  }
+
+  removeMembership(membershipId: number) {
+    return this.request<{ deleted: boolean; id: number }>(`/tenants/memberships/${membershipId}`, {
+      method: 'DELETE',
+    });
+  }
+
+  getRoles(): Promise<{ roles: RoleDefinition[]; permissions: PermissionDefinition[] }> {
+    return this.request('/tenants/roles');
+  }
+
+  createRole(payload: { name: string; description: string; permissionIds: number[] }) {
+    return this.request('/tenants/roles', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  updateRole(roleId: number, payload: { name: string; description: string; permissionIds: number[] }) {
+    return this.request(`/tenants/roles/${roleId}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  deleteRole(roleId: number) {
+    return this.request<{ deleted: boolean; id: number }>(`/tenants/roles/${roleId}`, {
+      method: 'DELETE',
+    });
+  }
+
+  registerPermission(payload: { key: string; scope: string; description: string }) {
+    return this.request('/tenants/permissions', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  getModules(): Promise<{ modules: TenantModule[] }> {
+    return this.request('/tenants/modules');
+  }
+
+  setModuleEnabled(moduleKey: string, enabled: boolean) {
+    return this.request(`/tenants/modules/${encodeURIComponent(moduleKey)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ enabled }),
+    });
+  }
+
+  createModule(payload: {
+    appName: string;
+    moduleKey?: string;
+    recordNoun: string;
+    domainSummary?: string;
+    statuses: string[];
+    supportsPipelineBoard: boolean;
+    boardLabel?: string;
+  }) {
+    return this.request<{ module: TenantModule }>('/tenants/modules', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  saveModuleSchema(
+    moduleKey: string,
+    payload: {
+      customFields?: {
+        key: string;
+        label: string;
+        type: 'text' | 'number' | 'select' | 'date';
+        placeholder?: string;
+        options?: string[];
+      }[];
+      statuses?: string[];
+      supportsPipelineBoard?: boolean;
+      boardLabel?: string;
+    },
+  ) {
+    return this.request<{ module: TenantModule }>(
+      `/tenants/modules/${encodeURIComponent(moduleKey)}/schema`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      },
+    );
+  }
+
+  getRecords(moduleKey?: string): Promise<{ records: TenantRecord[] }> {
+    const q = moduleKey ? `?moduleKey=${encodeURIComponent(moduleKey)}` : '';
+    return this.request(`/tenants/records${q}`);
+  }
+
+  createRecord(payload: {
+    moduleKey: string;
+    title: string;
+    status?: string;
+    dataJson?: Record<string, unknown>;
+  }) {
+    return this.request<{ record: TenantRecord }>('/tenants/records', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  updateRecord(
+    id: number,
+    payload: { title?: string; status?: string; dataJson?: Record<string, unknown> },
+  ) {
+    return this.request<{ record: TenantRecord }>(`/tenants/records/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  deleteRecord(id: number) {
+    return this.request(`/tenants/records/${id}`, {
+      method: 'DELETE',
+    });
+  }
+
+  getAuditLogs(): Promise<{ auditLogs: AuditLogEntry[] }> {
+    return this.request('/tenants/audit');
+  }
+
+  getOutbox(): Promise<{ events: OutboxEventEntry[] }> {
+    return this.request('/tenants/outbox');
+  }
+
+  dispatchOutbox(simulateFailure = false) {
+    return this.request<{ result: { scanned: number; completed: number; failed: number } }>(
+      '/tenants/outbox/dispatch',
+      {
+        method: 'POST',
+        body: JSON.stringify({ simulateFailure }),
+      },
+    );
+  }
+
+  retryOutboxEvent(id: number) {
+    return this.request(`/tenants/outbox/${id}/retry`, { method: 'POST' });
+  }
+
+  getNotifications(): Promise<{ notifications: NotificationEntry[] }> {
+    return this.request('/tenants/notifications');
+  }
+
+  sendNotification(payload: {
+    channel: 'in-app' | 'email';
+    recipient: string;
+    subject: string;
+    body: string;
+  }) {
+    return this.request('/tenants/notifications', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  getIntegrations(): Promise<{ integrations: IntegrationEntry[] }> {
+    return this.request('/tenants/integrations');
+  }
+
+  registerIntegration(payload: { adapterKey: string; endpoint: string }) {
+    return this.request('/tenants/integrations', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  testIntegration(integrationId: number) {
+    return this.request<{ integration: IntegrationEntry }>(
+      `/tenants/integrations/${integrationId}/test`,
+      { method: 'POST' },
+    );
+  }
+
+  async exportTenantData(format: 'json' | 'csv'): Promise<{
+    filename: string;
+    mimeType: string;
+    content: string;
+  }> {
+    const headers = new Headers();
+    if (this.organizationId) {
+      headers.set('X-Organization-Id', String(this.organizationId));
+    }
+    const res = await authFetch(`/api/v1/tenants/export?format=${format}`, { headers });
+    const content = await res.text();
+    if (!res.ok) {
+      let msg = `Export failed with status ${res.status}`;
+      let code = 'EXPORT_ERROR';
+      let correlationId = res.headers.get('X-Correlation-Id') ?? 'unknown';
+      try {
+        const parsed = JSON.parse(content) as { error?: ApiErrorShape };
+        if (parsed.error) {
+          msg = parsed.error.message;
+          code = parsed.error.code;
+          correlationId = parsed.error.correlation_id;
+        }
+      } catch {
+        // ignore non-JSON error
+      }
+      throw new ForgeCoreApiError(res.status, {
+        code,
+        message: msg,
+        correlation_id: correlationId,
+      });
+    }
+    return {
+      filename: format === 'csv' ? 'forgecore-records.csv' : 'forgecore-tenant-export.json',
+      mimeType: format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8',
+      content,
+    };
+  }
+
+  importTenantData(payload: { records: unknown[]; modules?: unknown[] }) {
+    return this.request<{
+      recordsRestored: number;
+      skippedDuplicates: number;
+      modulesRestored: number;
+    }>('/tenants/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  getApiKeys(): Promise<{ apiKeys: TenantApiKey[]; migrationRequired: boolean }> {
+    return this.request('/tenants/api-keys');
+  }
+
+  createApiKey(payload: { name: string; permissions: string[] }): Promise<{
+    rawKey: string;
+    apiKey: TenantApiKey;
+  }> {
+    return this.request('/tenants/api-keys', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  revokeApiKey(keyId: number) {
+    return this.request<{ revoked: boolean; id: number }>(`/tenants/api-keys/${keyId}`, {
+      method: 'DELETE',
+    });
+  }
+
+  runSecurityCheck(): Promise<SecurityCheckResult> {
+    return this.request('/tenants/security-check', { method: 'POST' });
+  }
+}
+
+export const forgeCoreClient = new ForgeCoreClient();

@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+
+# Environment & Secrets
+.env
+.env.local
+.env.development.local
+.env.test.local
+.env.staging.local
+.env.production.local
+*.pem
+*.key
+
+# Build & Test Outputs
+dist/
+coverage/
+test-results/
+playwright-report/
+.vite/
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+*.log

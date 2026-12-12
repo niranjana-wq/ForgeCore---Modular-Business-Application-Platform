@@ -1,0 +1,64 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --fc-bg: #FAFAFA;
+    --fc-rail: #F4F4F5;
+    --fc-surface: #FFFFFF;
+    --fc-surface-subtle: #F4F4F5;
+    --fc-text: #18181B;
+    --fc-muted: #52525B;
+    --fc-primary: #2563EB;
+    --fc-primary-hover: #1D4ED8;
+    --fc-ink-cta: #18181B;
+    --fc-ink-cta-hover: #27272A;
+    --fc-ink-cta-text: #FFFFFF;
+    --fc-success: #15803D;
+    --fc-warning: #B45309;
+    --fc-error: #B91C1C;
+    --fc-border: #E4E4E7;
+    --fc-border-strong: #D4D4D8;
+  }
+
+  .dark {
+    --fc-bg: #09090B;
+    --fc-rail: #09090B;
+    --fc-surface: #111114;
+    --fc-surface-subtle: #18181B;
+    --fc-text: #F4F4F5;
+    --fc-muted: #A1A1AA;
+    --fc-primary: #60A5FA;
+    --fc-primary-hover: #93C5FD;
+    --fc-ink-cta: #FAFAFA;
+    --fc-ink-cta-hover: #E4E4E7;
+    --fc-ink-cta-text: #09090B;
+    --fc-success: #4ADE80;
+    --fc-warning: #FBBF24;
+    --fc-error: #F87171;
+    --fc-border: #27272A;
+    --fc-border-strong: #3F3F46;
+  }
+
+  html,
+  body {
+    background-color: var(--fc-bg);
+    color: var(--fc-text);
+    font-family: "DM Sans", system-ui, -apple-system, sans-serif;
+    font-size: 14px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  h1,
+  h2,
+  h3,
+  .font-display {
+    font-family: "Bricolage Grotesque", "DM Sans", system-ui, sans-serif;
+  }
+
+  .font-mono {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}

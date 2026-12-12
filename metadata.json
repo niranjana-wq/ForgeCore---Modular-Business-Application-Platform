@@ -1,0 +1,5 @@
+{
+  "name": "ForgeCore — Modular Business Application Platform",
+  "description": "Reusable domain-neutral modular business operating platform supporting multi-workspace domain packs, dynamic module registry, tasks, attendance, CRM, inventory, and human-approved AI inbox workflows.",
+  "requestFramePermissions": []
+}

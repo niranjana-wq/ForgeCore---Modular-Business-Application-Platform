@@ -1,0 +1,17 @@
+{
+  "name": "@forgecore/app-hrflow",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "dependencies": {
+    "@forgecore/authorization": "1.0.0",
+    "@forgecore/contracts": "1.0.0",
+    "@forgecore/events": "1.0.0",
+    "@forgecore/module-sdk": "1.0.0",
+    "@forgecore/notifications": "1.0.0"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  }
+}

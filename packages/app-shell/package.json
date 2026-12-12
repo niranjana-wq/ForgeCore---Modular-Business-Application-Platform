@@ -1,0 +1,14 @@
+{
+  "name": "@forgecore/app-shell",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "dependencies": {
+    "@forgecore/ui": "1.0.0",
+    "@forgecore/api-client": "1.0.0"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  }
+}

@@ -1,0 +1,191 @@
+import crypto from 'node:crypto';
+import type { Request, Response, NextFunction } from 'express';
+import { SessionRevocationStore } from '../../packages/auth/src/index.ts';
+import { getSupabaseAdmin, isSupabaseServerConfigured } from '../lib/supabase-admin.ts';
+
+export const sessionRevocationStore = new SessionRevocationStore();
+
+export interface AuthenticatedUser {
+  uid: string;
+  email: string;
+  name?: string;
+}
+
+export interface ApiKeyAuthContext {
+  id: number;
+  organizationId: number;
+  name: string;
+  keyPrefix: string;
+  permissions: string[];
+  createdByUid: string;
+}
+
+export interface TenantContext {
+  organizationId: number;
+  organizationSlug: string;
+  organizationName: string;
+  userId: number;
+  membershipId: number;
+  roleKeys: string[];
+  permissions: string[];
+}
+
+export interface AuthRequest extends Request {
+  correlationId?: string;
+  user?: AuthenticatedUser;
+  internalUserId?: number;
+  apiKeyAuth?: ApiKeyAuthContext;
+  tenant?: TenantContext;
+}
+
+export function hashApiKey(rawKey: string): string {
+  return crypto.createHash('sha256').update(rawKey).digest('hex');
+}
+
+export function generateTenantApiKey(): {
+  rawKey: string;
+  prefix: string;
+  hash: string;
+} {
+  const secretPart = crypto.randomBytes(24).toString('base64url');
+  const rawKey = `fc_live_${secretPart}`;
+  return {
+    rawKey,
+    prefix: rawKey.slice(0, 16),
+    hash: hashApiKey(rawKey),
+  };
+}
+
+export function attachCorrelationId(
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction,
+): void {
+  const headerVal = req.headers['x-correlation-id'];
+  const correlationId =
+    typeof headerVal === 'string' && headerVal.trim() ? headerVal.trim() : crypto.randomUUID();
+  req.correlationId = correlationId;
+  res.setHeader('X-Correlation-Id', correlationId);
+  next();
+}
+
+export function sendApiError(
+  res: Response,
+  status: number,
+  code: string,
+  message: string,
+  correlationId?: string,
+): void {
+  res.status(status).json({
+    error: {
+      code,
+      message,
+      correlation_id: correlationId ?? 'unknown',
+    },
+  });
+}
+
+export const requireAuth = async (
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  if (!isSupabaseServerConfigured()) {
+    sendApiError(
+      res,
+      503,
+      'SUPABASE_NOT_CONFIGURED',
+      'Supabase environment variables (SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY) are not configured yet.',
+      req.correlationId,
+    );
+    return;
+  }
+
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    sendApiError(res, 401, 'UNAUTHORIZED', 'Missing Bearer authentication token.', req.correlationId);
+    return;
+  }
+
+  const token = authHeader.slice('Bearer '.length).trim();
+  if (!token) {
+    sendApiError(res, 401, 'UNAUTHORIZED', 'Empty authentication token.', req.correlationId);
+    return;
+  }
+
+  if (sessionRevocationStore.isRevoked(token)) {
+    sendApiError(res, 401, 'SESSION_REVOKED', 'Authentication session has been revoked.', req.correlationId);
+    return;
+  }
+
+  try {
+    const supabase = getSupabaseAdmin();
+
+    // Support scoped tenant API keys (fc_live_...)
+    if (token.startsWith('fc_live_')) {
+      const keyHash = hashApiKey(token);
+      const { data: keyRow, error: keyErr } = await supabase
+        .from('tenant_api_keys')
+        .select('*')
+        .eq('key_hash', keyHash)
+        .is('revoked_at', null)
+        .maybeSingle();
+
+      if (keyErr || !keyRow) {
+        sendApiError(res, 401, 'INVALID_TOKEN', 'Invalid or revoked API key.', req.correlationId);
+        return;
+      }
+
+      const perms = Array.isArray(keyRow.permissions_json)
+        ? keyRow.permissions_json.map((p: unknown) => String(p))
+        : [];
+
+      req.apiKeyAuth = {
+        id: Number(keyRow.id),
+        organizationId: Number(keyRow.organization_id),
+        name: String(keyRow.name),
+        keyPrefix: String(keyRow.key_prefix),
+        permissions: perms,
+        createdByUid: String(keyRow.created_by_uid),
+      };
+      req.user = {
+        uid: String(keyRow.created_by_uid),
+        email: `apikey:${String(keyRow.key_prefix)}`,
+        name: String(keyRow.name),
+      };
+
+      void supabase
+        .from('tenant_api_keys')
+        .update({ last_used_at: new Date().toISOString() })
+        .eq('id', keyRow.id)
+        .then(() => undefined);
+
+      next();
+      return;
+    }
+
+    const { data, error } = await supabase.auth.getUser(token);
+    if (error || !data?.user) {
+      sendApiError(res, 401, 'INVALID_TOKEN', 'Invalid or expired Supabase session.', req.correlationId);
+      return;
+    }
+
+    const meta = data.user.user_metadata as Record<string, unknown> | undefined;
+    const rawName =
+      typeof meta?.full_name === 'string'
+        ? meta.full_name
+        : typeof meta?.name === 'string'
+          ? meta.name
+          : undefined;
+
+    req.user = {
+      uid: data.user.id,
+      email: data.user.email ?? `${data.user.id}@users.local`,
+      name: rawName,
+    };
+    next();
+  } catch (error) {
+    console.error('Error verifying authentication credential:', error);
+    sendApiError(res, 401, 'INVALID_TOKEN', 'Unable to verify authentication session.', req.correlationId);
+  }
+};
