@@ -1,0 +1,8 @@
+# Expected final output and definition of done
+Deliver a reusable base, not a hard-coded CRM. One versioned core and SDK support multiple domain packs with independent configuration, migrations, permissions and UI. Switching domains means enabling a different pack or creating a separate workspace; never overwrite existing business data. Support coexistence where dependencies allow.
+
+Deliverables: Ubuntu .deb or AppImage; Windows installer; Android APK (AAB optional); web build/PWA; local server and optional cloud deployment; local worker; documented API and module SDK; sample domain packs; setup, backup, restore and upgrade guides; test evidence and license inventory. ArtCraft integration delivered at the approved depth, not assumed fully embedded.
+
+Acceptance demonstration: create a service workspace with customers/tasks and a textile workspace with orders/production using the same core. Enable/disable modules without core edits. Use all four clients to update authorized records. Disconnect Android, queue a change, reconnect and resolve conflicts. Submit a notebook photo to a local worker, review extracted draft and approve. Repeat with an authorized cloud adapter or test double clearly identified. Prove local-only mode never uploads confidential inputs. Restore a backup and test tenant isolation. Document actual OS/device coverage and failures.
+
+Release only after owner acceptance. No mandatory paid dependencies; document real hosting and hardware costs. Provide source, reproducible build instructions, known limitations and migration path. Future projects should reuse the core through module SDK and domain packs, not fork the entire application.
