@@ -29,6 +29,11 @@ alter table public.module_installations enable row level security;
 alter table public.idempotency_keys enable row level security;
 
 -- Tenant-scoped policies
+drop policy if exists tenant_records_member_all on public.tenant_records;
+create policy tenant_records_member_all on public.tenant_records
+  for all using (public.has_tenant_access(organization_id))
+  with check (public.has_tenant_access(organization_id));
+
 drop policy if exists org_memberships_tenant_select on public.organization_memberships;
 create policy org_memberships_tenant_select on public.organization_memberships
   for select using (public.has_tenant_access(organization_id));

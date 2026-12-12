@@ -10,8 +10,11 @@ import {
   generateTenantApiKey,
   requireAuth,
   sendApiError,
+  sessionRevocationStore,
   type AuthRequest,
 } from '../middleware/auth.ts';
+import { LEADFLOW_MANIFEST } from '../../apps/leadflow/src/index.ts';
+import { HRFLOW_MANIFEST } from '../../apps/hrflow/src/index.ts';
 import { createRateLimiter } from '../middleware/rate-limit.ts';
 import {
   requirePermission,
@@ -224,6 +227,19 @@ apiRouter.post('/auth/register', registerLimiter, async (req: AuthRequest, res) 
 // Protected routes require valid Supabase Auth JWT or scoped API key + internal user sync
 apiRouter.use(apiLimiter);
 apiRouter.use(requireAuth);
+
+apiRouter.post('/auth/logout', (req: AuthRequest, res) => {
+  const authHeader = req.headers.authorization;
+  const token = authHeader?.startsWith('Bearer ') ? authHeader.slice('Bearer '.length).trim() : '';
+  if (token) {
+    sessionRevocationStore.revoke(token);
+  }
+  res.json({
+    revoked: Boolean(token),
+    correlation_id: req.correlationId,
+  });
+});
+
 apiRouter.use(resolveInternalUser);
 
 // 1. Authenticated Identity & Multi-Org Membership Overview
@@ -1144,6 +1160,13 @@ tenantRouter.post('/permissions', requirePermission('roles.manage'), async (req:
     console.error('Failed to register permission:', error);
     sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to register permission.', req.correlationId);
   }
+});
+
+tenantRouter.get('/modules/catalog', (req: AuthRequest, res) => {
+  res.json({
+    manifests: [LEADFLOW_MANIFEST, HRFLOW_MANIFEST],
+    correlation_id: req.correlationId,
+  });
 });
 
 tenantRouter.get('/modules', async (req: AuthRequest, res) => {

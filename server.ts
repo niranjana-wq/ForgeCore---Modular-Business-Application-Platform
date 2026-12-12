@@ -17,7 +17,7 @@ async function startServer() {
   if (config.NODE_ENV === 'production' || config.NODE_ENV === 'staging') {
     const distDir = path.join(__dirname, 'dist');
     app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
+    app.use((_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {

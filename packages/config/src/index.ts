@@ -14,7 +14,6 @@ const EnvSchema = z.object({
   VITE_SUPABASE_URL: z.string().default(''),
   VITE_SUPABASE_ANON_KEY: z.string().default(''),
   DATABASE_URL: z.string().default(''),
-  REDIS_URL: z.string().default(''),
   FORGECORE_WEBHOOK_SECRET: z.string().default(''),
   FORGECORE_ENCRYPTION_KEY: z.string().default(''),
   RESEND_API_KEY: z.string().default(''),

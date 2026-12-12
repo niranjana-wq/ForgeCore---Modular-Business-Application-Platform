@@ -42,19 +42,28 @@ ForgeCore is a reusable, multi-tenant modular business application foundation. I
 
 ## Testing
 
-Run all backend, architecture-boundary, security, acceptance, frontend component, build, and lint checks with one command:
+Run backend, acceptance, architecture-boundary, security, UI component, build, and lint checks:
 
 ```bash
 npm run test:all
 ```
 
+Run Playwright browser E2E, responsive (360px / tablet / desktop), and keyboard tests:
+
+```bash
+npm run test:e2e
+```
+
+Live PostgreSQL migration & RLS tests (`tests/db.live.test.ts`) run automatically as part of `npm test` when `DATABASE_URL` is configured, and skip safely when `DATABASE_URL` is absent.
+
 ## Backup & Restore
 
-- Backup: `powershell -File scripts/db-backup.ps1`
+- Backup: `powershell -File scripts/db-backup.ps1` (outputs custom-format `.dump` files to `./backups`, 30-day retention recommended off-host)
 - Restore: `powershell -File scripts/db-restore.ps1 -BackupFile .\backups\forgecore_YYYYMMDD_HHMMSS.dump`
 - Rollback latest migration: `npm run db:rollback`
 
-## Known Limitations
+## Explicitly Deferred (Phase 2+)
 
-- PostgreSQL RLS integration tests execute live against `DATABASE_URL` when configured; without a running PostgreSQL instance, unit/API/architecture/UI tests run in-memory.
-- Multi-device offline sync (Android/Desktop) and AI capture adapters are deferred to Phase 2 after core web stability.
+- Android application, Windows/Ubuntu desktop installers, offline sync & conflict resolution
+- OCR, voice transcription, AI structured extraction, local/cloud AI worker routing, ArtCraft integration, and multi-PC job pooling
+- See [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md) for the complete release scope and limitations.

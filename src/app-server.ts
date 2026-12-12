@@ -20,15 +20,17 @@ export function createApiApp() {
     }),
   );
   app.use(
-    cors({
-      origin(origin, callback) {
-        if (!origin) return callback(null, true);
-        if (config.corsOrigins.length === 0 || config.corsOrigins.includes(origin)) {
-          return callback(null, true);
-        }
-        return callback(new Error('Origin not allowed by CORS policy'));
-      },
-      credentials: true,
+    cors((req, callback) => {
+      const origin = req.headers.origin;
+      const host = req.headers.host;
+      const sameOrigin = Boolean(
+        origin && host && (origin === `http://${host}` || origin === `https://${host}`),
+      );
+      if (!origin || sameOrigin || config.corsOrigins.length === 0 || config.corsOrigins.includes(origin)) {
+        callback(null, { origin: true, credentials: true });
+        return;
+      }
+      callback(new Error('Origin not allowed by CORS policy'));
     }),
   );
   app.use(express.json({ limit: '2mb' }));

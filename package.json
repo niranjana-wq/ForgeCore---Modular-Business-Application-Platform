@@ -15,6 +15,7 @@
     "lint": "eslint .",
     "test": "tsx --test tests/*.test.ts",
     "test:ui": "vitest run",
+    "test:e2e": "playwright test",
     "test:all": "npm test && npm run test:ui && npm run build && npm run lint",
     "db:migrate": "tsx scripts/db-migrate.ts up",
     "db:rollback": "tsx scripts/db-migrate.ts down",
@@ -37,6 +38,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^9.21.0",
+    "@playwright/test": "^1.66.0",
     "@tailwindcss/vite": "^4.0.9",
     "@testing-library/jest-dom": "^6.6.3",
     "@testing-library/react": "^16.3.0",
