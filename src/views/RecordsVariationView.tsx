@@ -35,6 +35,7 @@ interface RecordsVariationViewProps {
     supportsPipelineBoard: boolean;
     boardLabel?: string;
   }) => Promise<void>;
+  onDeleteModule: (moduleKey: string) => Promise<void>;
   onSaveModuleSchema: (
     moduleKey: string,
     payload: {
@@ -101,6 +102,7 @@ export const RecordsVariationView: React.FC<RecordsVariationViewProps> = ({
   currentUserEmail,
   onToggleModule,
   onCreateModule,
+  onDeleteModule,
   onSaveModuleSchema,
   onCreateRecord,
   onUpdateRecord,
@@ -128,6 +130,7 @@ export const RecordsVariationView: React.FC<RecordsVariationViewProps> = ({
   const [newModStages, setNewModStages] = useState('open, triage, scheduled, resolved');
   const [newModBoard, setNewModBoard] = useState(true);
   const [creatingModule, setCreatingModule] = useState(false);
+  const [confirmDeleteModuleKey, setConfirmDeleteModuleKey] = useState<string | null>(null);
 
   // Create record state
   const [showCreate, setShowCreate] = useState(false);
@@ -845,6 +848,38 @@ export const RecordsVariationView: React.FC<RecordsVariationViewProps> = ({
                   >
                     Open Board
                   </Button>
+                )}
+                {spec.isCustomModule && (
+                  confirmDeleteModuleKey === spec.moduleKey ? (
+                    <div className="flex items-center gap-1">
+                      <Button
+                        size="sm"
+                        variant="danger"
+                        onClick={async () => {
+                          await onDeleteModule(spec.moduleKey);
+                          setConfirmDeleteModuleKey(null);
+                        }}
+                      >
+                        Confirm
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => setConfirmDeleteModuleKey(null)}
+                      >
+                        Cancel
+                      </Button>
+                    </div>
+                  ) : (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      title="Delete custom module"
+                      onClick={() => setConfirmDeleteModuleKey(spec.moduleKey)}
+                    >
+                      <Trash2 className="h-3.5 w-3.5 text-[var(--fc-error)]" />
+                    </Button>
+                  )
                 )}
               </div>
             </Surface>

@@ -10,13 +10,11 @@ import {
   generateTenantApiKey,
   requireAuth,
   sendApiError,
-  sessionRevocationStore,
   type AuthRequest,
 } from '../middleware/auth.ts';
-import { LEADFLOW_MANIFEST } from '../../apps/leadflow/src/index.ts';
-import { HRFLOW_MANIFEST } from '../../apps/hrflow/src/index.ts';
 import { createRateLimiter } from '../middleware/rate-limit.ts';
 import {
+  requireAnyPermission,
   requirePermission,
   resolveInternalUser,
   resolveTenantContext,
@@ -26,11 +24,98 @@ import { recordAuditEvent } from './audit.ts';
 import {
   dispatchOutboxForOrganization,
   enqueueOutboxEvent,
+  processBackgroundJobsForOrganization,
   testIntegrationAdapter,
 } from './outbox.ts';
 import { sendPlatformEmail } from './email.ts';
-import { validateWebhookEndpoint } from './security.ts';
+import {
+  encryptCredential,
+  hashCredentialOrToken,
+  validateWebhookEndpoint,
+} from './security.ts';
 import { resolveTenantQuotas } from '../apps/variations/registry.ts';
+
+function isMissingMigrationTableError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  return (
+    err.code === '42P01' ||
+    err.code === 'PGRST205' ||
+    err.code === '42703' ||
+    /does not exist|schema cache/i.test(err.message ?? '')
+  );
+}
+
+async function isRecipientUnsubscribed(
+  supabase: ReturnType<typeof getSupabaseAdmin>,
+  orgId: number,
+  recipient: string,
+  channel: string,
+): Promise<boolean> {
+  const normalized = recipient.trim().toLowerCase();
+  const { data, error } = await supabase
+    .from('notification_preferences')
+    .select('unsubscribed')
+    .eq('organization_id', orgId)
+    .eq('recipient', normalized)
+    .eq('channel', channel)
+    .maybeSingle();
+  if (error || !data) return false;
+  return Boolean(data.unsubscribed);
+}
+
+async function checkIdempotencyCache(params: {
+  supabase: ReturnType<typeof getSupabaseAdmin>;
+  orgId: number;
+  idempotencyKey: string;
+  requestHash: string;
+}): Promise<
+  | { hit: false }
+  | { hit: true; conflict: true }
+  | { hit: true; conflict: false; status: number; body: Record<string, unknown> }
+> {
+  const { data, error } = await params.supabase
+    .from('idempotency_keys')
+    .select('request_hash, response_status, response_body_json, expires_at')
+    .eq('organization_id', params.orgId)
+    .eq('idempotency_key', params.idempotencyKey)
+    .gt('expires_at', new Date().toISOString())
+    .maybeSingle();
+
+  if (error || !data) return { hit: false };
+  if (String(data.request_hash) !== params.requestHash) {
+    return { hit: true, conflict: true };
+  }
+  return {
+    hit: true,
+    conflict: false,
+    status: Number(data.response_status),
+    body: (data.response_body_json ?? {}) as Record<string, unknown>,
+  };
+}
+
+async function storeIdempotencyResult(params: {
+  supabase: ReturnType<typeof getSupabaseAdmin>;
+  orgId: number;
+  idempotencyKey: string;
+  requestHash: string;
+  status: number;
+  body: Record<string, unknown>;
+}) {
+  await params.supabase
+    .from('idempotency_keys')
+    .upsert(
+      {
+        organization_id: params.orgId,
+        idempotency_key: params.idempotencyKey,
+        request_hash: params.requestHash,
+        response_status: params.status,
+        response_body_json: params.body,
+        expires_at: new Date(Date.now() + 24 * 60 * 60_000).toISOString(),
+      },
+      { onConflict: 'organization_id,idempotency_key' },
+    )
+    .then(() => undefined, () => undefined);
+}
 
 async function getOrgQuotas(supabase: ReturnType<typeof getSupabaseAdmin>, orgId: number) {
   const { data: orgRow } = await supabase
@@ -39,6 +124,45 @@ async function getOrgQuotas(supabase: ReturnType<typeof getSupabaseAdmin>, orgId
     .eq('id', orgId)
     .maybeSingle();
   return resolveTenantQuotas((orgRow?.settings_json ?? {}) as Record<string, unknown>);
+}
+
+async function isRemovingLastActiveOwner(
+  supabase: ReturnType<typeof getSupabaseAdmin>,
+  orgId: number,
+  targetMembershipId: number,
+): Promise<boolean> {
+  const { data: ownerRole } = await supabase
+    .from('roles')
+    .select('id')
+    .eq('organization_id', orgId)
+    .eq('key', 'owner')
+    .maybeSingle();
+  if (!ownerRole) return false;
+
+  const { data: targetOwnerLink } = await supabase
+    .from('membership_roles')
+    .select('id')
+    .eq('membership_id', targetMembershipId)
+    .eq('role_id', ownerRole.id)
+    .maybeSingle();
+  if (!targetOwnerLink) return false;
+
+  const { data: activeMemberships } = await supabase
+    .from('organization_memberships')
+    .select('id')
+    .eq('organization_id', orgId)
+    .eq('status', 'active');
+  const activeIds = (activeMemberships ?? []).map((m) => Number(m.id));
+  if (!activeIds.includes(targetMembershipId)) return false;
+  if (activeIds.length <= 1) return true;
+
+  const { data: ownerLinks } = await supabase
+    .from('membership_roles')
+    .select('membership_id')
+    .eq('role_id', ownerRole.id)
+    .in('membership_id', activeIds);
+  const activeOwnerIds = new Set((ownerLinks ?? []).map((l) => Number(l.membership_id)));
+  return activeOwnerIds.size <= 1 && activeOwnerIds.has(targetMembershipId);
 }
 
 async function notifyWorkflowChange(params: {
@@ -55,31 +179,45 @@ async function notifyWorkflowChange(params: {
   const email = params.recipientEmail.trim().toLowerCase();
   if (!email || !email.includes('@')) return;
 
+  const inAppOptOut = await isRecipientUnsubscribed(params.supabase, params.orgId, email, 'in-app');
   await params.supabase.from('notification_records').insert({
     organization_id: params.orgId,
     channel: 'in-app',
     recipient: email,
     subject: params.subject,
-    body: params.body,
-    status: 'delivered',
+    body: inAppOptOut ? `${params.body} (Skipped: recipient unsubscribed)` : params.body,
+    status: inAppOptOut ? 'failed' : 'delivered',
     correlation_id: params.correlationId,
   });
 
-  const mailRes = await sendPlatformEmail({
-    to: email,
-    subject: `[${params.orgName}] ${params.subject}`,
-    text: params.body,
-  });
+  const emailOptOut = await isRecipientUnsubscribed(params.supabase, params.orgId, email, 'email');
+  if (emailOptOut) {
+    await params.supabase.from('notification_records').insert({
+      organization_id: params.orgId,
+      channel: 'email',
+      recipient: email,
+      subject: params.subject,
+      body: `${params.body} (Skipped: recipient unsubscribed from email notifications)`,
+      status: 'failed',
+      correlation_id: params.correlationId,
+    });
+  } else {
+    const mailRes = await sendPlatformEmail({
+      to: email,
+      subject: `[${params.orgName}] ${params.subject}`,
+      text: params.body,
+    });
 
-  await params.supabase.from('notification_records').insert({
-    organization_id: params.orgId,
-    channel: 'email',
-    recipient: email,
-    subject: params.subject,
-    body: `${params.body} (${mailRes.detail})`,
-    status: mailRes.status,
-    correlation_id: params.correlationId,
-  });
+    await params.supabase.from('notification_records').insert({
+      organization_id: params.orgId,
+      channel: 'email',
+      recipient: email,
+      subject: params.subject,
+      body: `${params.body} (${mailRes.detail})`,
+      status: mailRes.status,
+      correlation_id: params.correlationId,
+    });
+  }
 
   await enqueueOutboxEvent({
     organizationId: params.orgId,
@@ -227,20 +365,47 @@ apiRouter.post('/auth/register', registerLimiter, async (req: AuthRequest, res) 
 // Protected routes require valid Supabase Auth JWT or scoped API key + internal user sync
 apiRouter.use(apiLimiter);
 apiRouter.use(requireAuth);
-
-apiRouter.post('/auth/logout', (req: AuthRequest, res) => {
-  const authHeader = req.headers.authorization;
-  const token = authHeader?.startsWith('Bearer ') ? authHeader.slice('Bearer '.length).trim() : '';
-  if (token) {
-    sessionRevocationStore.revoke(token);
-  }
-  res.json({
-    revoked: Boolean(token),
-    correlation_id: req.correlationId,
-  });
-});
-
 apiRouter.use(resolveInternalUser);
+
+function resolveJwtExpiryIso(authHeader: string | undefined): string {
+  try {
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      const token = authHeader.slice('Bearer '.length).trim();
+      const parts = token.split('.');
+      if (parts.length === 3) {
+        const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
+          exp?: number;
+        };
+        if (typeof payload.exp === 'number' && payload.exp * 1000 > Date.now()) {
+          return new Date(payload.exp * 1000).toISOString();
+        }
+      }
+    }
+  } catch {
+    // Fallback to default 24h revocation window
+  }
+  return new Date(Date.now() + 24 * 60 * 60_000).toISOString();
+}
+
+apiRouter.post('/auth/logout', async (req: AuthRequest, res) => {
+  if (!req.authTokenHash || !req.user) {
+    res.json({ revoked: false, correlation_id: req.correlationId });
+    return;
+  }
+  const supabase = getSupabaseAdmin();
+  const { error } = await supabase
+    .from('revoked_sessions')
+    .upsert(
+      {
+        token_hash: req.authTokenHash,
+        user_uid: req.user.uid,
+        expires_at: resolveJwtExpiryIso(req.headers.authorization),
+      },
+      { onConflict: 'token_hash' },
+    );
+
+  res.json({ revoked: !error, correlation_id: req.correlationId });
+});
 
 // 1. Authenticated Identity & Multi-Org Membership Overview
 apiRouter.get('/me', async (req: AuthRequest, res) => {
@@ -514,7 +679,10 @@ tenantRouter.patch('/organization', requirePermission('orgs.manage'), async (req
   }
 });
 
-tenantRouter.get('/memberships', async (req: AuthRequest, res) => {
+tenantRouter.get(
+  '/memberships',
+  requireAnyPermission('members.manage', 'roles.manage', 'orgs.manage', 'audit.read', 'records.write'),
+  async (req: AuthRequest, res) => {
   try {
     const supabase = getSupabaseAdmin();
     const orgId = req.tenant!.organizationId;
@@ -705,17 +873,36 @@ tenantRouter.patch(
       const membershipId = Number(req.params.membershipId);
       const status = req.body?.status;
 
-      if (!['active', 'invited', 'suspended'].includes(status)) {
+      if (!Number.isInteger(membershipId) || membershipId <= 0) {
+        sendApiError(res, 400, 'VALIDATION_ERROR', 'Valid membership ID is required.', req.correlationId);
+        return;
+      }
+
+      if (!['active', 'invited', 'suspended', 'revoked'].includes(status)) {
         sendApiError(res, 400, 'VALIDATION_ERROR', 'Invalid membership status.', req.correlationId);
         return;
       }
 
-      if (membershipId === req.tenant!.membershipId && status === 'suspended') {
+      if (membershipId === req.tenant!.membershipId && (status === 'suspended' || status === 'revoked')) {
         sendApiError(
           res,
           400,
           'VALIDATION_ERROR',
           'You cannot suspend your own active membership.',
+          req.correlationId,
+        );
+        return;
+      }
+
+      if (
+        (status === 'suspended' || status === 'revoked' || status === 'invited') &&
+        (await isRemovingLastActiveOwner(supabase, orgId, membershipId))
+      ) {
+        sendApiError(
+          res,
+          400,
+          'LAST_OWNER_PROTECTED',
+          'Cannot deactivate the last active organization owner.',
           req.correlationId,
         );
         return;
@@ -762,6 +949,10 @@ tenantRouter.put(
       const supabase = getSupabaseAdmin();
       const orgId = req.tenant!.organizationId;
       const membershipId = Number(req.params.membershipId);
+      if (!Number.isInteger(membershipId) || membershipId <= 0) {
+        sendApiError(res, 400, 'VALIDATION_ERROR', 'Valid membership ID is required.', req.correlationId);
+        return;
+      }
       const roleIds = Array.isArray(req.body?.roleIds)
         ? [...new Set(req.body.roleIds.map((r: unknown) => Number(r)).filter((n: number) => Number.isInteger(n) && n > 0))]
         : [];
@@ -795,9 +986,51 @@ tenantRouter.put(
         .eq('organization_id', orgId)
         .in('id', roleIds);
 
-      if (!validRoles || validRoles.length === 0) {
-        sendApiError(res, 400, 'VALIDATION_ERROR', 'No valid organization roles specified.', req.correlationId);
+      if (!validRoles || validRoles.length !== roleIds.length) {
+        sendApiError(res, 400, 'VALIDATION_ERROR', 'All specified roleIds must belong to this organization.', req.correlationId);
         return;
+      }
+
+      const nextIncludesOwner = validRoles.some((r) => String(r.key) === 'owner');
+      if (!nextIncludesOwner && (await isRemovingLastActiveOwner(supabase, orgId, membershipId))) {
+        sendApiError(
+          res,
+          400,
+          'LAST_OWNER_PROTECTED',
+          'Cannot remove the Owner role from the last active organization owner.',
+          req.correlationId,
+        );
+        return;
+      }
+
+      // Escalation guard: caller cannot assign roles granting permissions the caller lacks
+      const callerPerms = new Set(req.tenant!.permissions);
+      const { data: rolePermLinks } = await supabase
+        .from('role_permissions')
+        .select('role_id, permission_id')
+        .in(
+          'role_id',
+          validRoles.map((r) => Number(r.id)),
+        );
+      const assignedPermIds = [...new Set((rolePermLinks ?? []).map((rp) => Number(rp.permission_id)))];
+      if (assignedPermIds.length > 0) {
+        const { data: permRows } = await supabase
+          .from('permissions')
+          .select('id, key')
+          .in('id', assignedPermIds);
+        const disallowed = (permRows ?? [])
+          .map((p) => String(p.key))
+          .filter((key) => !callerPerms.has(key));
+        if (disallowed.length > 0) {
+          sendApiError(
+            res,
+            403,
+            'PRIVILEGE_ESCALATION_DENIED',
+            `Cannot assign role(s) containing permissions you do not hold: ${disallowed.join(', ')}.`,
+            req.correlationId,
+          );
+          return;
+        }
       }
 
       await supabase.from('membership_roles').delete().eq('membership_id', membershipId);
@@ -860,6 +1093,17 @@ tenantRouter.delete(
         return;
       }
 
+      if (await isRemovingLastActiveOwner(supabase, orgId, membershipId)) {
+        sendApiError(
+          res,
+          400,
+          'LAST_OWNER_PROTECTED',
+          'Cannot remove the last active organization owner.',
+          req.correlationId,
+        );
+        return;
+      }
+
       const { data: deleted, error } = await supabase
         .from('organization_memberships')
         .delete()
@@ -892,7 +1136,10 @@ tenantRouter.delete(
   },
 );
 
-tenantRouter.get('/roles', async (req: AuthRequest, res) => {
+tenantRouter.get(
+  '/roles',
+  requireAnyPermission('members.manage', 'roles.manage', 'orgs.manage', 'audit.read', 'records.write'),
+  async (req: AuthRequest, res) => {
   try {
     const supabase = getSupabaseAdmin();
     const orgId = req.tenant!.organizationId;
@@ -942,7 +1189,13 @@ tenantRouter.post('/roles', requirePermission('roles.manage'), async (req: AuthR
     const description =
       typeof req.body?.description === 'string' ? req.body.description.trim() : '';
     const permissionIds: number[] = Array.isArray(req.body?.permissionIds)
-      ? req.body.permissionIds.filter((id: unknown) => Number.isInteger(id))
+      ? Array.from(
+          new Set(
+            (req.body.permissionIds as unknown[])
+              .map((id) => Number(id))
+              .filter((n) => Number.isInteger(n) && n > 0),
+          ),
+        )
       : [];
 
     if (!name) {
@@ -950,7 +1203,45 @@ tenantRouter.post('/roles', requirePermission('roles.manage'), async (req: AuthR
       return;
     }
 
+    const callerPerms = new Set(req.tenant!.permissions);
+    let validPermIds: number[] = [];
+    if (permissionIds.length > 0) {
+      const { data: validPerms } = await supabase
+        .from('permissions')
+        .select('id, key')
+        .in('id', permissionIds);
+      if (!validPerms || validPerms.length !== permissionIds.length) {
+        sendApiError(res, 400, 'VALIDATION_ERROR', 'One or more permission IDs do not exist.', req.correlationId);
+        return;
+      }
+      const disallowed = validPerms
+        .map((p) => String(p.key))
+        .filter((k) => !callerPerms.has(k));
+      if (disallowed.length > 0) {
+        sendApiError(
+          res,
+          403,
+          'PRIVILEGE_ESCALATION_DENIED',
+          `Cannot grant permissions you do not hold: ${disallowed.join(', ')}.`,
+          req.correlationId,
+        );
+        return;
+      }
+      validPermIds = validPerms.map((p) => Number(p.id));
+    }
+
     const key = name.toLowerCase().replace(/[^a-z0-9]+/g, '_');
+    const { data: existingRoleWithKey } = await supabase
+      .from('roles')
+      .select('id')
+      .eq('organization_id', orgId)
+      .eq('key', key)
+      .maybeSingle();
+    if (existingRoleWithKey) {
+      sendApiError(res, 409, 'CONFLICT', `A role with key "${key}" already exists.`, req.correlationId);
+      return;
+    }
+
     const { data: created, error } = await supabase
       .from('roles')
       .insert({ organization_id: orgId, key, name, description })
@@ -959,9 +1250,9 @@ tenantRouter.post('/roles', requirePermission('roles.manage'), async (req: AuthR
 
     if (error || !created) throw new Error('Role insert failed.');
 
-    if (permissionIds.length > 0) {
+    if (validPermIds.length > 0) {
       await supabase.from('role_permissions').insert(
-        permissionIds.map((pid) => ({ role_id: created.id, permission_id: pid })),
+        validPermIds.map((pid) => ({ role_id: created.id, permission_id: pid })),
       );
     }
 
@@ -973,7 +1264,7 @@ tenantRouter.post('/roles', requirePermission('roles.manage'), async (req: AuthR
       resourceType: 'role',
       resourceId: String(created.id),
       correlationId: req.correlationId ?? 'req',
-      metadata: { key, permission_count: permissionIds.length },
+      metadata: { key, permission_count: validPermIds.length },
     });
 
     res.status(201).json({ role: created, correlation_id: req.correlationId });
@@ -1018,6 +1309,44 @@ tenantRouter.put('/roles/:roleId', requirePermission('roles.manage'), async (req
       return;
     }
 
+    if (String(existingRole.key) === 'owner') {
+      sendApiError(
+        res,
+        400,
+        'VALIDATION_ERROR',
+        'The built-in Owner role permissions cannot be modified.',
+        req.correlationId,
+      );
+      return;
+    }
+
+    const callerPerms = new Set(req.tenant!.permissions);
+    let validPermIds: number[] = [];
+    if (permissionIds.length > 0) {
+      const { data: validPerms } = await supabase
+        .from('permissions')
+        .select('id, key')
+        .in('id', permissionIds);
+      if (!validPerms || validPerms.length !== permissionIds.length) {
+        sendApiError(res, 400, 'VALIDATION_ERROR', 'One or more permission IDs do not exist.', req.correlationId);
+        return;
+      }
+      const disallowed = validPerms
+        .map((p) => String(p.key))
+        .filter((k) => !callerPerms.has(k));
+      if (disallowed.length > 0) {
+        sendApiError(
+          res,
+          403,
+          'PRIVILEGE_ESCALATION_DENIED',
+          `Cannot grant permissions you do not hold: ${disallowed.join(', ')}.`,
+          req.correlationId,
+        );
+        return;
+      }
+      validPermIds = validPerms.map((p) => Number(p.id));
+    }
+
     const { data: updated, error } = await supabase
       .from('roles')
       .update({ name, description })
@@ -1027,15 +1356,6 @@ tenantRouter.put('/roles/:roleId', requirePermission('roles.manage'), async (req
       .single();
 
     if (error || !updated) throw new Error('Role update failed.');
-
-    let validPermIds: number[] = [];
-    if (permissionIds.length > 0) {
-      const { data: validPerms } = await supabase
-        .from('permissions')
-        .select('id')
-        .in('id', permissionIds);
-      validPermIds = (validPerms ?? []).map((p) => Number(p.id));
-    }
 
     await supabase.from('role_permissions').delete().eq('role_id', roleId);
     if (validPermIds.length > 0) {
@@ -1160,13 +1480,6 @@ tenantRouter.post('/permissions', requirePermission('roles.manage'), async (req:
     console.error('Failed to register permission:', error);
     sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to register permission.', req.correlationId);
   }
-});
-
-tenantRouter.get('/modules/catalog', (req: AuthRequest, res) => {
-  res.json({
-    manifests: [LEADFLOW_MANIFEST, HRFLOW_MANIFEST],
-    correlation_id: req.correlationId,
-  });
 });
 
 tenantRouter.get('/modules', async (req: AuthRequest, res) => {
@@ -1360,6 +1673,53 @@ tenantRouter.post('/modules', requirePermission('orgs.manage'), async (req: Auth
   }
 });
 
+tenantRouter.delete('/modules/:moduleKey', requirePermission('orgs.manage'), async (req: AuthRequest, res) => {
+  try {
+    const supabase = getSupabaseAdmin();
+    const orgId = req.tenant!.organizationId;
+    const moduleKey = String(req.params.moduleKey ?? '').trim();
+
+    if (['core.records', 'variation.leadflow', 'variation.hrflow'].includes(moduleKey)) {
+      sendApiError(
+        res,
+        400,
+        'BUILTIN_MODULE_PROTECTED',
+        'Built-in platform modules cannot be deleted; disable them instead.',
+        req.correlationId,
+      );
+      return;
+    }
+
+    const { data: deleted, error } = await supabase
+      .from('tenant_modules')
+      .delete()
+      .eq('organization_id', orgId)
+      .eq('module_key', moduleKey)
+      .select('id');
+
+    if (error) throw new Error('Failed to delete variation module.');
+    if (!deleted || deleted.length === 0) {
+      sendApiError(res, 404, 'NOT_FOUND', 'Custom variation module not found.', req.correlationId);
+      return;
+    }
+
+    await recordAuditEvent({
+      organizationId: orgId,
+      actorUserId: req.internalUserId,
+      actorEmail: req.user!.email,
+      action: 'MODULE_DELETED',
+      resourceType: 'tenant_module',
+      resourceId: moduleKey,
+      correlationId: req.correlationId ?? 'req',
+    });
+
+    res.json({ deleted: true, moduleKey, correlation_id: req.correlationId });
+  } catch (error) {
+    console.error('Failed to delete custom module:', error);
+    sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to delete variation module.', req.correlationId);
+  }
+});
+
 tenantRouter.put('/modules/:moduleKey/schema', requirePermission('orgs.manage'), async (req: AuthRequest, res) => {
   try {
     const supabase = getSupabaseAdmin();
@@ -1496,12 +1856,16 @@ tenantRouter.get('/records', requirePermission('records.read'), async (req: Auth
       ? req.query.status.trim()
       : null;
     const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+    const limitParam = Number(req.query.limit);
+    const limit = Number.isInteger(limitParam) && limitParam > 0 ? Math.min(limitParam, 500) : 500;
 
     let query = supabase
       .from('tenant_records')
       .select('*')
       .eq('organization_id', orgId)
-      .order('id', { ascending: false });
+      .is('deleted_at', null)
+      .order('id', { ascending: false })
+      .limit(limit);
 
     if (moduleKey) {
       query = query.eq('module_key', moduleKey);
@@ -1513,17 +1877,19 @@ tenantRouter.get('/records', requirePermission('records.read'), async (req: Auth
     const { data: rows, error } = await query;
     if (error) throw new Error('Records query failed.');
 
-    let mapped = (rows ?? []).map((r) => ({
-      id: Number(r.id),
-      organizationId: Number(r.organization_id),
-      moduleKey: String(r.module_key),
-      title: String(r.title),
-      status: String(r.status),
-      dataJson: (r.data_json ?? {}) as Record<string, unknown>,
-      createdByUid: String(r.created_by_uid),
-      createdAt: String(r.created_at),
-      updatedAt: String(r.updated_at),
-    }));
+    let mapped = (rows ?? [])
+      .filter((r) => !r.deleted_at)
+      .map((r) => ({
+        id: Number(r.id),
+        organizationId: Number(r.organization_id),
+        moduleKey: String(r.module_key),
+        title: String(r.title),
+        status: String(r.status),
+        dataJson: (r.data_json ?? {}) as Record<string, unknown>,
+        createdByUid: String(r.created_by_uid),
+        createdAt: String(r.created_at),
+        updatedAt: String(r.updated_at),
+      }));
 
     if (q) {
       mapped = mapped.filter(
@@ -1566,11 +1932,45 @@ tenantRouter.post('/records', requirePermission('records.write'), async (req: Au
       return;
     }
 
+    const idempotencyKeyHeader = req.headers['idempotency-key'];
+    const idempotencyKey =
+      typeof idempotencyKeyHeader === 'string' && idempotencyKeyHeader.trim().length >= 8
+        ? idempotencyKeyHeader.trim().slice(0, 128)
+        : null;
+    const requestHash = idempotencyKey
+      ? hashCredentialOrToken(JSON.stringify({ route: 'POST:/tenants/records', moduleKey, title, status, dataJson }))
+      : '';
+
+    if (idempotencyKey) {
+      const cached = await checkIdempotencyCache({
+        supabase,
+        orgId,
+        idempotencyKey,
+        requestHash,
+      });
+      if (cached.hit) {
+        if (cached.conflict) {
+          sendApiError(
+            res,
+            409,
+            'IDEMPOTENCY_KEY_REUSED',
+            'Idempotency-Key was already used with a different request payload.',
+            req.correlationId,
+          );
+          return;
+        }
+        res.setHeader('X-Idempotency-Replayed', 'true');
+        res.status(cached.status).json(cached.body);
+        return;
+      }
+    }
+
     const quotas = await getOrgQuotas(supabase, orgId);
     const { count: recordsCount } = await supabase
       .from('tenant_records')
       .select('id', { count: 'exact', head: true })
-      .eq('organization_id', orgId);
+      .eq('organization_id', orgId)
+      .is('deleted_at', null);
 
     if ((recordsCount ?? 0) >= quotas.maxRecords) {
       sendApiError(
@@ -1634,7 +2034,19 @@ tenantRouter.post('/records', requirePermission('records.write'), async (req: Au
       metadata: { module_key: moduleKey, status, assigned_to: assigneeEmail || undefined },
     });
 
-    res.status(201).json({ record: created, correlation_id: req.correlationId });
+    const responseBody = { record: created, correlation_id: req.correlationId };
+    if (idempotencyKey) {
+      await storeIdempotencyResult({
+        supabase,
+        orgId,
+        idempotencyKey,
+        requestHash,
+        status: 201,
+        body: responseBody,
+      });
+    }
+
+    res.status(201).json(responseBody);
   } catch (error) {
     console.error('Failed to create record:', error);
     sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to create record.', req.correlationId);
@@ -1646,6 +2058,10 @@ tenantRouter.patch('/records/:recordId', requirePermission('records.write'), asy
     const supabase = getSupabaseAdmin();
     const orgId = req.tenant!.organizationId;
     const recordId = Number(req.params.recordId);
+    if (!Number.isInteger(recordId) || recordId <= 0) {
+      sendApiError(res, 400, 'VALIDATION_ERROR', 'Valid record ID is required.', req.correlationId);
+      return;
+    }
     const status = typeof req.body?.status === 'string' ? req.body.status.trim() : undefined;
     const title = typeof req.body?.title === 'string' ? req.body.title.trim() : undefined;
     const hasDataJson =
@@ -1661,12 +2077,12 @@ tenantRouter.patch('/records/:recordId', requirePermission('records.write'), asy
 
     const { data: previous } = await supabase
       .from('tenant_records')
-      .select('id, module_key, title, status, data_json, created_by_uid')
+      .select('id, module_key, title, status, data_json, created_by_uid, deleted_at')
       .eq('id', recordId)
       .eq('organization_id', orgId)
       .maybeSingle();
 
-    if (!previous) {
+    if (!previous || previous.deleted_at) {
       sendApiError(res, 404, 'NOT_FOUND', 'Record not found in active organization.', req.correlationId);
       return;
     }
@@ -1746,6 +2162,10 @@ tenantRouter.delete('/records/:recordId', requirePermission('records.write'), as
     const supabase = getSupabaseAdmin();
     const orgId = req.tenant!.organizationId;
     const recordId = Number(req.params.recordId);
+    if (!Number.isInteger(recordId) || recordId <= 0) {
+      sendApiError(res, 400, 'VALIDATION_ERROR', 'Valid record ID is required.', req.correlationId);
+      return;
+    }
 
     const { data: deleted, error } = await supabase
       .from('tenant_records')
@@ -1824,7 +2244,10 @@ tenantRouter.get('/audit', requirePermission('audit.read'), async (req: AuthRequ
   }
 });
 
-tenantRouter.get('/outbox', async (req: AuthRequest, res) => {
+tenantRouter.get(
+  '/outbox',
+  requireAnyPermission('jobs.dispatch', 'audit.read'),
+  async (req: AuthRequest, res) => {
   try {
     const supabase = getSupabaseAdmin();
     const orgId = req.tenant!.organizationId;
@@ -1890,10 +2313,18 @@ tenantRouter.post('/outbox/:id/retry', requirePermission('jobs.dispatch'), async
     const supabase = getSupabaseAdmin();
     const orgId = req.tenant!.organizationId;
     const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      sendApiError(res, 400, 'VALIDATION_ERROR', 'Valid outbox event ID is required.', req.correlationId);
+      return;
+    }
 
     const { data: updated } = await supabase
       .from('outbox_events')
-      .update({ status: 'pending', last_error: null })
+      .update({
+        status: 'pending',
+        last_error: null,
+        next_attempt_at: new Date().toISOString(),
+      })
       .eq('id', id)
       .eq('organization_id', orgId)
       .select()
@@ -1912,7 +2343,242 @@ tenantRouter.post('/outbox/:id/retry', requirePermission('jobs.dispatch'), async
   }
 });
 
-tenantRouter.get('/notifications', async (req: AuthRequest, res) => {
+// Durable Background Jobs API (backed by 003_lifecycle_jobs_and_dlq.sql)
+tenantRouter.get(
+  '/jobs',
+  requireAnyPermission('jobs.dispatch', 'audit.read'),
+  async (req: AuthRequest, res) => {
+  try {
+    const supabase = getSupabaseAdmin();
+    const orgId = req.tenant!.organizationId;
+    const { data: rows, error } = await supabase
+      .from('background_jobs')
+      .select('*')
+      .eq('organization_id', orgId)
+      .order('created_at', { ascending: false })
+      .limit(50);
+
+    if (error) {
+      if (isMissingMigrationTableError(error)) {
+        res.json({ jobs: [], migrationRequired: true, correlation_id: req.correlationId });
+        return;
+      }
+      throw new Error('Failed to load background jobs.');
+    }
+
+    res.json({
+      jobs: (rows ?? []).map((j) => ({
+        id: String(j.id),
+        organizationId: Number(j.organization_id),
+        jobType: String(j.job_type),
+        idempotencyKey: String(j.idempotency_key),
+        status: String(j.status),
+        attempts: Number(j.attempts),
+        maxAttempts: Number(j.max_attempts),
+        leaseOwner: j.lease_owner ? String(j.lease_owner) : null,
+        lastError: j.last_error ? String(j.last_error) : null,
+        scheduledAt: String(j.scheduled_at),
+        completedAt: j.completed_at ? String(j.completed_at) : null,
+        createdAt: String(j.created_at),
+      })),
+      migrationRequired: false,
+      correlation_id: req.correlationId,
+    });
+  } catch (error) {
+    console.error('Failed to fetch background jobs:', error);
+    sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to load background jobs.', req.correlationId);
+  }
+});
+
+tenantRouter.post('/jobs', requirePermission('jobs.dispatch'), async (req: AuthRequest, res) => {
+  try {
+    const supabase = getSupabaseAdmin();
+    const orgId = req.tenant!.organizationId;
+    const jobType =
+      typeof req.body?.jobType === 'string' && req.body.jobType.trim()
+        ? req.body.jobType.trim().slice(0, 60)
+        : 'outbox.dispatch';
+    const payload =
+      req.body?.payload && typeof req.body.payload === 'object' ? req.body.payload : {};
+    const headerKey = req.headers['idempotency-key'];
+    const idempotencyKey =
+      typeof req.body?.idempotencyKey === 'string' && req.body.idempotencyKey.trim()
+        ? req.body.idempotencyKey.trim().slice(0, 120)
+        : typeof headerKey === 'string' && headerKey.trim()
+          ? headerKey.trim().slice(0, 120)
+          : crypto.randomUUID();
+
+    const { data: existingJob, error: existingErr } = await supabase
+      .from('background_jobs')
+      .select('*')
+      .eq('organization_id', orgId)
+      .eq('job_type', jobType)
+      .eq('idempotency_key', idempotencyKey)
+      .maybeSingle();
+
+    if (existingErr) {
+      if (isMissingMigrationTableError(existingErr)) {
+        sendApiError(
+          res,
+          503,
+          'MIGRATION_REQUIRED',
+          'Run supabase/migrations/003_lifecycle_jobs_and_dlq.sql in Supabase SQL Editor to enable durable jobs.',
+          req.correlationId,
+        );
+        return;
+      }
+      throw new Error('Failed to check existing background job.');
+    }
+
+    if (existingJob) {
+      res.setHeader('X-Idempotency-Replayed', 'true');
+      res.status(200).json({
+        job: {
+          id: String(existingJob.id),
+          organizationId: Number(existingJob.organization_id),
+          jobType: String(existingJob.job_type),
+          idempotencyKey: String(existingJob.idempotency_key),
+          status: String(existingJob.status),
+          attempts: Number(existingJob.attempts),
+          maxAttempts: Number(existingJob.max_attempts),
+          leaseOwner: existingJob.lease_owner ? String(existingJob.lease_owner) : null,
+          lastError: existingJob.last_error ? String(existingJob.last_error) : null,
+          scheduledAt: String(existingJob.scheduled_at),
+          completedAt: existingJob.completed_at ? String(existingJob.completed_at) : null,
+          createdAt: String(existingJob.created_at),
+        },
+        correlation_id: req.correlationId,
+      });
+      return;
+    }
+
+    const { data: created, error } = await supabase
+      .from('background_jobs')
+      .insert({
+        organization_id: orgId,
+        job_type: jobType,
+        idempotency_key: idempotencyKey,
+        correlation_id: req.correlationId ?? 'req',
+        payload_json: payload,
+        status: 'queued',
+      })
+      .select()
+      .single();
+
+    if (error) {
+      if (isMissingMigrationTableError(error)) {
+        sendApiError(
+          res,
+          503,
+          'MIGRATION_REQUIRED',
+          'Run supabase/migrations/003_lifecycle_jobs_and_dlq.sql in Supabase SQL Editor to enable durable jobs.',
+          req.correlationId,
+        );
+        return;
+      }
+      throw new Error('Failed to queue background job.');
+    }
+
+    if (req.body?.runImmediately !== false) {
+      await processBackgroundJobsForOrganization({ organizationId: orgId });
+    }
+
+    const { data: latest } = await supabase
+      .from('background_jobs')
+      .select('*')
+      .eq('id', created.id)
+      .eq('organization_id', orgId)
+      .single();
+
+    const jobRow = latest ?? created;
+    res.status(201).json({
+      job: {
+        id: String(jobRow.id),
+        organizationId: Number(jobRow.organization_id),
+        jobType: String(jobRow.job_type),
+        idempotencyKey: String(jobRow.idempotency_key),
+        status: String(jobRow.status),
+        attempts: Number(jobRow.attempts),
+        maxAttempts: Number(jobRow.max_attempts),
+        leaseOwner: jobRow.lease_owner ? String(jobRow.lease_owner) : null,
+        lastError: jobRow.last_error ? String(jobRow.last_error) : null,
+        scheduledAt: String(jobRow.scheduled_at),
+        completedAt: jobRow.completed_at ? String(jobRow.completed_at) : null,
+        createdAt: String(jobRow.created_at),
+      },
+      correlation_id: req.correlationId,
+    });
+  } catch (error) {
+    console.error('Failed to create background job:', error);
+    sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to enqueue background job.', req.correlationId);
+  }
+});
+
+tenantRouter.post('/jobs/:jobId/cancel', requirePermission('jobs.dispatch'), async (req: AuthRequest, res) => {
+  try {
+    const supabase = getSupabaseAdmin();
+    const orgId = req.tenant!.organizationId;
+    const jobId = String(req.params.jobId ?? '').trim();
+
+    const { data: updated, error } = await supabase
+      .from('background_jobs')
+      .update({ status: 'cancelled' })
+      .eq('id', jobId)
+      .eq('organization_id', orgId)
+      .in('status', ['queued', 'failed'])
+      .select('id, status')
+      .maybeSingle();
+
+    if (error) throw new Error('Job cancel failed.');
+    if (!updated) {
+      sendApiError(res, 404, 'NOT_FOUND', 'Queued job not found.', req.correlationId);
+      return;
+    }
+
+    res.json({ cancelled: true, id: updated.id, correlation_id: req.correlationId });
+  } catch (error) {
+    console.error('Failed to cancel background job:', error);
+    sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to cancel background job.', req.correlationId);
+  }
+});
+
+tenantRouter.post('/jobs/:jobId/retry', requirePermission('jobs.dispatch'), async (req: AuthRequest, res) => {
+  try {
+    const supabase = getSupabaseAdmin();
+    const orgId = req.tenant!.organizationId;
+    const jobId = String(req.params.jobId ?? '').trim();
+
+    const { data: updated, error } = await supabase
+      .from('background_jobs')
+      .update({
+        status: 'queued',
+        last_error: null,
+        scheduled_at: new Date().toISOString(),
+      })
+      .eq('id', jobId)
+      .eq('organization_id', orgId)
+      .in('status', ['failed', 'dead_letter', 'cancelled'])
+      .select('id')
+      .maybeSingle();
+
+    if (error) throw new Error('Job retry failed.');
+    if (!updated) {
+      sendApiError(res, 404, 'NOT_FOUND', 'Retryable job not found.', req.correlationId);
+      return;
+    }
+
+    await processBackgroundJobsForOrganization({ organizationId: orgId });
+    res.json({ retried: true, id: updated.id, correlation_id: req.correlationId });
+  } catch (error) {
+    console.error('Failed to retry background job:', error);
+    sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to retry background job.', req.correlationId);
+  }
+});
+
+tenantRouter.get(
+  '/notifications',
+  requireAnyPermission('notifications.send', 'audit.read'),
+  async (req: AuthRequest, res) => {
   try {
     const supabase = getSupabaseAdmin();
     const orgId = req.tenant!.organizationId;
@@ -1943,6 +2609,121 @@ tenantRouter.get('/notifications', async (req: AuthRequest, res) => {
   }
 });
 
+tenantRouter.get(
+  '/notifications/preferences',
+  requireAnyPermission('notifications.send', 'audit.read'),
+  async (req: AuthRequest, res) => {
+  try {
+    const supabase = getSupabaseAdmin();
+    const orgId = req.tenant!.organizationId;
+    const { data: rows, error } = await supabase
+      .from('notification_preferences')
+      .select('*')
+      .eq('organization_id', orgId)
+      .order('updated_at', { ascending: false })
+      .limit(100);
+
+    if (error) {
+      if (isMissingMigrationTableError(error)) {
+        res.json({ preferences: [], migrationRequired: true, correlation_id: req.correlationId });
+        return;
+      }
+      throw new Error('Failed to load notification preferences.');
+    }
+
+    res.json({
+      preferences: (rows ?? []).map((p) => ({
+        id: Number(p.id),
+        recipient: String(p.recipient),
+        channel: String(p.channel) as 'in-app' | 'email' | 'sms',
+        unsubscribed: Boolean(p.unsubscribed),
+        updatedAt: String(p.updated_at),
+      })),
+      migrationRequired: false,
+      correlation_id: req.correlationId,
+    });
+  } catch (error) {
+    console.error('Failed to load notification preferences:', error);
+    sendApiError(
+      res,
+      500,
+      'INTERNAL_ERROR',
+      'Failed to load notification preferences.',
+      req.correlationId,
+    );
+  }
+});
+
+tenantRouter.put(
+  '/notifications/preferences',
+  requirePermission('notifications.send'),
+  async (req: AuthRequest, res) => {
+    try {
+      const supabase = getSupabaseAdmin();
+      const orgId = req.tenant!.organizationId;
+      const recipient =
+        typeof req.body?.recipient === 'string' ? req.body.recipient.trim().toLowerCase() : '';
+      const channel =
+        req.body?.channel === 'email' || req.body?.channel === 'sms' ? req.body.channel : 'in-app';
+      const unsubscribed = Boolean(req.body?.unsubscribed);
+
+      if (!recipient) {
+        sendApiError(res, 400, 'VALIDATION_ERROR', 'Recipient is required.', req.correlationId);
+        return;
+      }
+
+      const { data: saved, error } = await supabase
+        .from('notification_preferences')
+        .upsert(
+          {
+            organization_id: orgId,
+            recipient,
+            channel,
+            unsubscribed,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'organization_id,recipient,channel' },
+        )
+        .select()
+        .single();
+
+      if (error) {
+        if (isMissingMigrationTableError(error)) {
+          sendApiError(
+            res,
+            503,
+            'MIGRATION_REQUIRED',
+            'Run supabase/migrations/003_lifecycle_jobs_and_dlq.sql to persist notification preferences.',
+            req.correlationId,
+          );
+          return;
+        }
+        throw new Error('Failed to save notification preference.');
+      }
+
+      res.json({
+        preference: {
+          id: Number(saved.id),
+          recipient: String(saved.recipient),
+          channel: String(saved.channel),
+          unsubscribed: Boolean(saved.unsubscribed),
+          updatedAt: String(saved.updated_at),
+        },
+        correlation_id: req.correlationId,
+      });
+    } catch (error) {
+      console.error('Failed to save notification preference:', error);
+      sendApiError(
+        res,
+        500,
+        'INTERNAL_ERROR',
+        'Failed to save notification preference.',
+        req.correlationId,
+      );
+    }
+  },
+);
+
 tenantRouter.post('/notifications', requirePermission('notifications.send'), async (req: AuthRequest, res) => {
   try {
     const supabase = getSupabaseAdmin();
@@ -1960,7 +2741,11 @@ tenantRouter.post('/notifications', requirePermission('notifications.send'), asy
     let deliveryStatus: 'delivered' | 'queued' | 'failed' = 'delivered';
     let storedBody = body || subject;
 
-    if (channel === 'email') {
+    const optedOut = await isRecipientUnsubscribed(supabase, orgId, recipient, channel);
+    if (optedOut) {
+      deliveryStatus = 'failed';
+      storedBody = `${storedBody} (Blocked: recipient unsubscribed from ${channel})`;
+    } else if (channel === 'email') {
       const emailResult = await sendPlatformEmail({
         to: recipient,
         subject,
@@ -1992,7 +2777,86 @@ tenantRouter.post('/notifications', requirePermission('notifications.send'), asy
   }
 });
 
-tenantRouter.get('/integrations', async (req: AuthRequest, res) => {
+tenantRouter.post(
+  '/notifications/:notificationId/retry',
+  requirePermission('notifications.send'),
+  async (req: AuthRequest, res) => {
+    try {
+      const supabase = getSupabaseAdmin();
+      const orgId = req.tenant!.organizationId;
+      const notificationId = Number(req.params.notificationId);
+      if (!Number.isInteger(notificationId) || notificationId <= 0) {
+        sendApiError(res, 400, 'VALIDATION_ERROR', 'Valid notification ID is required.', req.correlationId);
+        return;
+      }
+
+      const { data: existing } = await supabase
+        .from('notification_records')
+        .select('*')
+        .eq('id', notificationId)
+        .eq('organization_id', orgId)
+        .maybeSingle();
+
+      if (!existing) {
+        sendApiError(res, 404, 'NOT_FOUND', 'Notification not found in active organization.', req.correlationId);
+        return;
+      }
+
+      const recipient = String(existing.recipient);
+      const channel = String(existing.channel);
+      const optedOut = await isRecipientUnsubscribed(supabase, orgId, recipient, channel);
+      if (optedOut) {
+        sendApiError(
+          res,
+          409,
+          'RECIPIENT_UNSUBSCRIBED',
+          `Recipient "${recipient}" is unsubscribed from "${channel}".`,
+          req.correlationId,
+        );
+        return;
+      }
+
+      const cleanBaseBody = String(existing.body)
+        .replace(/\s*\((?:Retry:|Email provider|Recorded in queue|Blocked:)[\s\S]*$/i, '')
+        .trim() || String(existing.subject);
+
+      let nextStatus: 'delivered' | 'queued' | 'failed' = 'delivered';
+      let detail = 'Notification re-delivered.';
+      if (channel === 'email') {
+        const resMail = await sendPlatformEmail({
+          to: recipient,
+          subject: String(existing.subject),
+          text: cleanBaseBody,
+        });
+        nextStatus = resMail.status;
+        detail = resMail.detail;
+      }
+
+      const { data: updated, error } = await supabase
+        .from('notification_records')
+        .update({
+          status: nextStatus,
+          body: `${cleanBaseBody} (Retry: ${detail})`.slice(0, 1000),
+          correlation_id: req.correlationId ?? String(existing.correlation_id),
+        })
+        .eq('id', notificationId)
+        .eq('organization_id', orgId)
+        .select()
+        .single();
+
+      if (error || !updated) throw new Error('Notification retry update failed.');
+      res.json({ notification: updated, correlation_id: req.correlationId });
+    } catch (error) {
+      console.error('Failed to retry notification:', error);
+      sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to retry notification.', req.correlationId);
+    }
+  },
+);
+
+tenantRouter.get(
+  '/integrations',
+  requireAnyPermission('integrations.manage', 'audit.read'),
+  async (req: AuthRequest, res) => {
   try {
     const supabase = getSupabaseAdmin();
     const orgId = req.tenant!.organizationId;
@@ -2012,6 +2876,7 @@ tenantRouter.get('/integrations', async (req: AuthRequest, res) => {
         status: String(i.status),
         attempts: Number(i.attempts),
         lastOutcome: String(i.last_outcome),
+        hasEncryptedSecret: Boolean(i.credentials_encrypted),
         correlationId: String(i.correlation_id),
         createdAt: String(i.created_at),
       })),
@@ -2041,7 +2906,11 @@ tenantRouter.post('/integrations', requirePermission('integrations.manage'), asy
       return;
     }
 
-    const { data: created, error } = await supabase
+    const rawSecret = `whsec_${crypto.randomBytes(24).toString('base64url')}`;
+    const encryptedCreds = encryptCredential(JSON.stringify({ webhookSecret: rawSecret }));
+
+    let createdRow: Record<string, unknown> | null = null;
+    const insertWithSecret = await supabase
       .from('integration_records')
       .insert({
         organization_id: orgId,
@@ -2049,13 +2918,34 @@ tenantRouter.post('/integrations', requirePermission('integrations.manage'), asy
         endpoint,
         status: 'succeeded',
         attempts: 1,
-        last_outcome: 'Adapter contract validated & registered.',
+        last_outcome: 'Adapter contract validated & webhook signing secret encrypted.',
+        credentials_encrypted: encryptedCreds,
         correlation_id: req.correlationId ?? 'req',
       })
       .select()
       .single();
 
-    if (error) throw new Error('Integration insert failed.');
+    if (insertWithSecret.error && isMissingMigrationTableError(insertWithSecret.error)) {
+      const fallbackInsert = await supabase
+        .from('integration_records')
+        .insert({
+          organization_id: orgId,
+          adapter_key: adapterKey,
+          endpoint,
+          status: 'succeeded',
+          attempts: 1,
+          last_outcome: 'Adapter contract validated & registered.',
+          correlation_id: req.correlationId ?? 'req',
+        })
+        .select()
+        .single();
+      if (fallbackInsert.error || !fallbackInsert.data) throw new Error('Integration insert failed.');
+      createdRow = fallbackInsert.data as Record<string, unknown>;
+    } else if (insertWithSecret.error || !insertWithSecret.data) {
+      throw new Error('Integration insert failed.');
+    } else {
+      createdRow = insertWithSecret.data as Record<string, unknown>;
+    }
 
     await recordAuditEvent({
       organizationId: orgId,
@@ -2068,12 +2958,130 @@ tenantRouter.post('/integrations', requirePermission('integrations.manage'), asy
       metadata: { endpoint },
     });
 
-    res.status(201).json({ integration: created, correlation_id: req.correlationId });
+    res.status(201).json({
+      integration: createdRow,
+      webhookSecret: rawSecret,
+      correlation_id: req.correlationId,
+    });
   } catch (error) {
     console.error('Failed to register integration:', error);
     sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to register integration.', req.correlationId);
   }
 });
+
+tenantRouter.post(
+  '/integrations/:integrationId/rotate-secret',
+  requirePermission('integrations.manage'),
+  async (req: AuthRequest, res) => {
+    try {
+      const supabase = getSupabaseAdmin();
+      const orgId = req.tenant!.organizationId;
+      const integrationId = Number(req.params.integrationId);
+      if (!Number.isInteger(integrationId) || integrationId <= 0) {
+        sendApiError(res, 400, 'VALIDATION_ERROR', 'Valid integration ID is required.', req.correlationId);
+        return;
+      }
+
+      const newSecret = `whsec_${crypto.randomBytes(24).toString('base64url')}`;
+      const encryptedCreds = encryptCredential(JSON.stringify({ webhookSecret: newSecret }));
+
+      const { data: updated, error } = await supabase
+        .from('integration_records')
+        .update({
+          credentials_encrypted: encryptedCreds,
+          last_outcome: 'Webhook signing secret rotated and encrypted at rest.',
+          correlation_id: req.correlationId ?? 'req',
+        })
+        .eq('id', integrationId)
+        .eq('organization_id', orgId)
+        .select('id, adapter_key')
+        .maybeSingle();
+
+      if (error) {
+        if (isMissingMigrationTableError(error)) {
+          sendApiError(
+            res,
+            503,
+            'MIGRATION_REQUIRED',
+            'Run supabase/migrations/003_lifecycle_jobs_and_dlq.sql to store per-integration encrypted secrets.',
+            req.correlationId,
+          );
+          return;
+        }
+        throw new Error('Secret rotation failed.');
+      }
+      if (!updated) {
+        sendApiError(res, 404, 'NOT_FOUND', 'Integration adapter not found.', req.correlationId);
+        return;
+      }
+
+      await recordAuditEvent({
+        organizationId: orgId,
+        actorUserId: req.internalUserId,
+        actorEmail: req.user!.email,
+        action: 'INTEGRATION_SECRET_ROTATED',
+        resourceType: 'integration_adapter',
+        resourceId: String(integrationId),
+        correlationId: req.correlationId ?? 'req',
+        metadata: { adapter_key: updated.adapter_key },
+      });
+
+      res.json({
+        integrationId,
+        webhookSecret: newSecret,
+        correlation_id: req.correlationId,
+      });
+    } catch (error) {
+      console.error('Failed to rotate integration secret:', error);
+      sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to rotate webhook secret.', req.correlationId);
+    }
+  },
+);
+
+tenantRouter.delete(
+  '/integrations/:integrationId',
+  requirePermission('integrations.manage'),
+  async (req: AuthRequest, res) => {
+    try {
+      const supabase = getSupabaseAdmin();
+      const orgId = req.tenant!.organizationId;
+      const integrationId = Number(req.params.integrationId);
+      if (!Number.isInteger(integrationId) || integrationId <= 0) {
+        sendApiError(res, 400, 'VALIDATION_ERROR', 'Valid integration ID is required.', req.correlationId);
+        return;
+      }
+
+      const { data: deleted, error } = await supabase
+        .from('integration_records')
+        .delete()
+        .eq('id', integrationId)
+        .eq('organization_id', orgId)
+        .select('id, adapter_key');
+
+      if (error) throw new Error('Delete failed.');
+      if (!deleted || deleted.length === 0) {
+        sendApiError(res, 404, 'NOT_FOUND', 'Integration adapter not found.', req.correlationId);
+        return;
+      }
+
+      await recordAuditEvent({
+        organizationId: orgId,
+        actorUserId: req.internalUserId,
+        actorEmail: req.user!.email,
+        action: 'INTEGRATION_DELETED',
+        resourceType: 'integration_adapter',
+        resourceId: String(integrationId),
+        correlationId: req.correlationId ?? 'req',
+        metadata: { adapter_key: deleted[0].adapter_key },
+      });
+
+      res.json({ deleted: true, id: integrationId, correlation_id: req.correlationId });
+    } catch (error) {
+      console.error('Failed to delete integration:', error);
+      sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to delete integration adapter.', req.correlationId);
+    }
+  },
+);
 
 tenantRouter.post(
   '/integrations/:integrationId/test',
@@ -2082,6 +3090,10 @@ tenantRouter.post(
     try {
       const orgId = req.tenant!.organizationId;
       const integrationId = Number(req.params.integrationId);
+      if (!Number.isInteger(integrationId) || integrationId <= 0) {
+        sendApiError(res, 400, 'VALIDATION_ERROR', 'Valid integration ID is required.', req.correlationId);
+        return;
+      }
       const updated = await testIntegrationAdapter({
         organizationId: orgId,
         integrationId,
@@ -2113,6 +3125,7 @@ tenantRouter.post(
           status: String(updated.status),
           attempts: Number(updated.attempts),
           lastOutcome: String(updated.last_outcome),
+          hasEncryptedSecret: Boolean(updated.credentials_encrypted),
           correlationId: String(updated.correlation_id),
           createdAt: String(updated.created_at),
         },
@@ -2134,7 +3147,12 @@ tenantRouter.get('/export', requirePermission('audit.read'), async (req: AuthReq
     const [orgRes, modRes, recRes, roleRes, auditRes] = await Promise.all([
       supabase.from('organizations').select('id, name, slug, app_profile, settings_json, created_at').eq('id', orgId).single(),
       supabase.from('tenant_modules').select('*').eq('organization_id', orgId),
-      supabase.from('tenant_records').select('*').eq('organization_id', orgId).order('id', { ascending: true }),
+      supabase
+        .from('tenant_records')
+        .select('*')
+        .eq('organization_id', orgId)
+        .is('deleted_at', null)
+        .order('id', { ascending: true }),
       supabase.from('roles').select('id, key, name, description').eq('organization_id', orgId),
       supabase.from('audit_logs').select('*').eq('organization_id', orgId).order('id', { ascending: false }).limit(250),
     ]);
@@ -2211,6 +3229,17 @@ tenantRouter.post('/import', requirePermission('records.write'), async (req: Aut
       return;
     }
 
+    if (rawModules.length > 0 && !req.tenant!.permissions.includes('orgs.manage')) {
+      sendApiError(
+        res,
+        403,
+        'FORBIDDEN',
+        'Missing required permission "orgs.manage" to restore module configurations.',
+        req.correlationId,
+      );
+      return;
+    }
+
     let modulesRestored = 0;
     for (const mod of rawModules.slice(0, 20)) {
       if (!mod || typeof mod !== 'object') continue;
@@ -2235,7 +3264,8 @@ tenantRouter.post('/import', requirePermission('records.write'), async (req: Aut
     const { data: existingRows } = await supabase
       .from('tenant_records')
       .select('module_key, title')
-      .eq('organization_id', orgId);
+      .eq('organization_id', orgId)
+      .is('deleted_at', null);
 
     const existingKeys = new Set(
       (existingRows ?? []).map((r) => `${String(r.module_key)}::${String(r.title).toLowerCase()}`),
@@ -2280,7 +3310,8 @@ tenantRouter.post('/import', requirePermission('records.write'), async (req: Aut
       const { count: currentRecords } = await supabase
         .from('tenant_records')
         .select('id', { count: 'exact', head: true })
-        .eq('organization_id', orgId);
+        .eq('organization_id', orgId)
+        .is('deleted_at', null);
 
       if ((currentRecords ?? 0) + toInsert.length > quotas.maxRecords) {
         sendApiError(
@@ -2335,7 +3366,7 @@ tenantRouter.post('/import', requirePermission('records.write'), async (req: Aut
   }
 });
 
-tenantRouter.post('/security-check', async (req: AuthRequest, res) => {
+tenantRouter.post('/security-check', requirePermission('audit.read'), async (req: AuthRequest, res) => {
   try {
     const supabase = getSupabaseAdmin();
     const activeOrgId = req.tenant!.organizationId;

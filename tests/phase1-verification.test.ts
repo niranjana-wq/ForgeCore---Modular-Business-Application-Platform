@@ -1,0 +1,1034 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import path from 'node:path';
+import test from 'node:test';
+import express from 'express';
+import { createApiApp } from '../src/app-server.ts';
+import { createStructuredLogger, loadRuntimeConfig } from '../src/core/config.ts';
+import { sendPlatformEmail } from '../src/core/email.ts';
+import {
+  dispatchOutboxForOrganization,
+  enqueueOutboxEvent,
+  processBackgroundJobsForOrganization,
+} from '../src/core/outbox.ts';
+import { verifyWebhookSignature } from '../src/core/security.ts';
+import { setSupabaseAdminForTest } from '../src/lib/supabase-admin.ts';
+import { InMemorySupabase } from './helpers/mock-supabase.ts';
+
+async function startTestServer(app: express.Express) {
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const { port } = server.address() as AddressInfo;
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    close: () =>
+      new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
+  };
+}
+
+async function apiJson<T = Record<string, unknown>>(
+  baseUrl: string,
+  route: string,
+  opts: {
+    method?: string;
+    token?: string;
+    orgId?: number;
+    body?: unknown;
+    headers?: Record<string, string>;
+  } = {},
+): Promise<{ status: number; headers: Headers; data: T }> {
+  const headers: Record<string, string> = { ...(opts.headers ?? {}) };
+  if (opts.token) headers.Authorization = `Bearer ${opts.token}`;
+  if (opts.orgId !== undefined) headers['X-Organization-Id'] = String(opts.orgId);
+  if (opts.body !== undefined && !headers['Content-Type']) {
+    headers['Content-Type'] = 'application/json';
+  }
+  const res = await fetch(`${baseUrl}/api/v1${route}`, {
+    method: opts.method ?? 'GET',
+    headers,
+    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+  });
+  const text = await res.text();
+  const data = (text ? JSON.parse(text) : {}) as T;
+  return { status: res.status, headers: res.headers, data };
+}
+
+test('Priority 1: Migration SQL contracts (001-005 + down) and runtime config/logger redaction', () => {
+  const migDir = path.resolve(process.cwd(), 'supabase/migrations');
+  const expectedFiles = [
+    '001_forgecore_schema.sql',
+    '002_api_keys.sql',
+    '003_lifecycle_jobs_and_dlq.sql',
+    '003_lifecycle_jobs_and_dlq.down.sql',
+    '004_rls_and_audit_immutability.sql',
+    '004_rls_and_audit_immutability.down.sql',
+    '005_revoked_sessions_rls_hardening.sql',
+    '005_revoked_sessions_rls_hardening.down.sql',
+    '006_internal_tables_rls_hardening.sql',
+    '006_internal_tables_rls_hardening.down.sql',
+  ];
+  for (const file of expectedFiles) {
+    const full = path.join(migDir, file);
+    assert.ok(fs.existsSync(full), `Missing migration file: ${file}`);
+    assert.ok(fs.readFileSync(full, 'utf8').trim().length > 20);
+  }
+
+  const m004 = fs.readFileSync(path.join(migDir, '004_rls_and_audit_immutability.sql'), 'utf8');
+  assert.match(m004, /has_tenant_access/i);
+  assert.match(m004, /trg_audit_logs_immutable/i);
+  assert.match(m004, /revoked_sessions enable row level security/i);
+
+  const m005 = fs.readFileSync(path.join(migDir, '005_revoked_sessions_rls_hardening.sql'), 'utf8');
+  assert.match(m005, /revoked_sessions enable row level security/i);
+
+  const m006 = fs.readFileSync(path.join(migDir, '006_internal_tables_rls_hardening.sql'), 'utf8');
+  assert.match(m006, /revoke all on table public\.integration_records/i);
+  assert.match(m006, /revoke insert, update, delete on table public\.tenant_records/i);
+
+  const cfg = loadRuntimeConfig({
+    NODE_ENV: 'test',
+    PORT: '3000',
+    CORS_ALLOWED_ORIGINS: 'https://app.example.com, https://admin.example.com',
+  });
+  assert.equal(cfg.PORT, 3000);
+  assert.deepEqual(cfg.corsOrigins, ['https://app.example.com', 'https://admin.example.com']);
+
+  const origLog = console.log;
+  const logged: string[] = [];
+  console.log = (msg?: unknown) => {
+    logged.push(String(msg ?? ''));
+  };
+  try {
+    const logger = createStructuredLogger('test-svc', 'info');
+    logger.info('check', { token: 'super-secret-jwt', safeField: 'ok' });
+    assert.equal(logged.length, 1);
+    const parsed = JSON.parse(logged[0]) as Record<string, unknown>;
+    assert.equal(parsed.token, '[REDACTED]');
+    assert.equal(parsed.safeField, 'ok');
+  } finally {
+    console.log = origLog;
+  }
+});
+
+test('Priority 2 & 3: Auth lifecycle, token revocation, expired JWTs, and cross-tenant isolation', async () => {
+  const mockDb = new InMemorySupabase();
+  setSupabaseAdminForTest(mockDb.asSupabaseClient());
+  const srv = await startTestServer(createApiApp());
+  try {
+    // Registration validation & duplicate email protection
+    const badReg = await apiJson(srv.baseUrl, '/auth/register', {
+      method: 'POST',
+      body: { email: 'not-an-email', password: '123' },
+    });
+    assert.equal(badReg.status, 400);
+
+    const regA = await apiJson<{ created: boolean }>(srv.baseUrl, '/auth/register', {
+      method: 'POST',
+      body: { email: 'alice@acme.test', password: 'Password123!', fullName: 'Alice Owner' },
+    });
+    assert.equal(regA.status, 201);
+    assert.equal(regA.data.created, true);
+
+    const dupReg = await apiJson<{ error: { code: string } }>(srv.baseUrl, '/auth/register', {
+      method: 'POST',
+      body: { email: 'alice@acme.test', password: 'Password123!' },
+    });
+    assert.equal(dupReg.status, 409);
+    assert.equal(dupReg.data.error.code, 'ACCOUNT_EXISTS');
+
+    // Issue valid tokens for Alice and Bob (distinct tenants)
+    const aliceAuthUser = Array.from(mockDb.authUsers.values()).find((u) => u.email === 'alice@acme.test')!;
+    const aliceToken = mockDb.issueJwtToken(aliceAuthUser.id, 3600);
+    const bob = mockDb.seedUserAndSignIn('bob@other.test', 'Password123!', 'Bob Other');
+
+    // Invalid and expired JWTs rejected
+    const expiredToken = mockDb.issueJwtToken(aliceAuthUser.id, -60);
+    const expiredRes = await apiJson<{ error: { code: string } }>(srv.baseUrl, '/me', {
+      token: expiredToken,
+    });
+    assert.equal(expiredRes.status, 401);
+    assert.equal(expiredRes.data.error.code, 'INVALID_TOKEN');
+
+    const tamperedRes = await apiJson<{ error: { code: string } }>(srv.baseUrl, '/me', {
+      token: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmYWtlIn0.tampered',
+    });
+    assert.equal(tamperedRes.status, 401);
+
+    // /me provisions starter workspaces for Alice and Bob independently
+    const aliceMe = await apiJson<{ memberships: { organizationId: number; organizationName: string }[] }>(
+      srv.baseUrl,
+      '/me',
+      { token: aliceToken },
+    );
+    assert.equal(aliceMe.status, 200);
+    assert.equal(aliceMe.data.memberships.length, 2);
+    const aliceOrgId = aliceMe.data.memberships[0].organizationId;
+
+    const bobMe = await apiJson<{ memberships: { organizationId: number }[] }>(srv.baseUrl, '/me', {
+      token: bob.token,
+    });
+    assert.equal(bobMe.status, 200);
+    const bobOrgId = bobMe.data.memberships[0].organizationId;
+    assert.notEqual(aliceOrgId, bobOrgId);
+
+    // Alice creates a private record in Org A
+    const createdRec = await apiJson<{ record: { id: number } }>(srv.baseUrl, '/tenants/records', {
+      method: 'POST',
+      token: aliceToken,
+      orgId: aliceOrgId,
+      body: { moduleKey: 'core.records', title: 'Alice Confidential', status: 'open', dataJson: {} },
+    });
+    assert.equal(createdRec.status, 201);
+    const aliceRecordId = createdRec.data.record.id;
+
+    // Bob cannot access Alice's org via header spoofing
+    const bobSpoof = await apiJson<{ error: { code: string } }>(srv.baseUrl, '/tenants/records', {
+      token: bob.token,
+      orgId: aliceOrgId,
+    });
+    assert.equal(bobSpoof.status, 403);
+    assert.equal(bobSpoof.data.error.code, 'TENANT_ACCESS_DENIED');
+
+    // Bob cannot IDOR-patch Alice's record using his own org header
+    const bobIdor = await apiJson<{ error: { code: string } }>(
+      srv.baseUrl,
+      `/tenants/records/${aliceRecordId}`,
+      {
+        method: 'PATCH',
+        token: bob.token,
+        orgId: bobOrgId,
+        body: { title: 'Tampered' },
+      },
+    );
+    assert.equal(bobIdor.status, 404);
+
+    // Bob's scoped API key cannot access Alice's org and cannot hit user routes
+    const bobKeyRes = await apiJson<{ rawKey: string }>(srv.baseUrl, '/tenants/api-keys', {
+      method: 'POST',
+      token: bob.token,
+      orgId: bobOrgId,
+      body: { name: 'Bob Key', permissions: ['records.read'] },
+    });
+    assert.equal(bobKeyRes.status, 201);
+
+    const keyUserRoute = await apiJson<{ error: { code: string } }>(srv.baseUrl, '/me', {
+      token: bobKeyRes.data.rawKey,
+    });
+    assert.equal(keyUserRoute.status, 403);
+    assert.equal(keyUserRoute.data.error.code, 'API_KEY_USER_ROUTE_UNSUPPORTED');
+
+    const keyCrossTenant = await apiJson<{ error: { code: string } }>(srv.baseUrl, '/tenants/records', {
+      token: bobKeyRes.data.rawKey,
+      orgId: aliceOrgId,
+    });
+    assert.equal(keyCrossTenant.status, 403);
+    assert.equal(keyCrossTenant.data.error.code, 'TENANT_ACCESS_DENIED');
+
+    // Automated security gate check passes
+    const secGate = await apiJson<{ passed: boolean; checks: { id: string; passed: boolean }[] }>(
+      srv.baseUrl,
+      '/tenants/security-check',
+      { method: 'POST', token: aliceToken, orgId: aliceOrgId },
+    );
+    assert.equal(secGate.status, 200);
+    assert.equal(secGate.data.passed, true);
+
+    // Logout revokes Alice's current session token immediately
+    const logoutRes = await apiJson<{ revoked: boolean }>(srv.baseUrl, '/auth/logout', {
+      method: 'POST',
+      token: aliceToken,
+    });
+    assert.equal(logoutRes.status, 200);
+    assert.equal(logoutRes.data.revoked, true);
+
+    const replayRevoked = await apiJson<{ error: { code: string } }>(srv.baseUrl, '/me', {
+      token: aliceToken,
+    });
+    assert.equal(replayRevoked.status, 401);
+    assert.equal(replayRevoked.data.error.code, 'TOKEN_REVOKED');
+  } finally {
+    setSupabaseAdminForTest(null);
+    await srv.close();
+  }
+});
+
+test('Priority 4: Permission enforcement, least-privilege guards, and privilege escalation prevention', async () => {
+  const mockDb = new InMemorySupabase();
+  setSupabaseAdminForTest(mockDb.asSupabaseClient());
+  const srv = await startTestServer(createApiApp());
+  try {
+    const owner = mockDb.seedUserAndSignIn('owner@rbac.test', 'Password123!', 'Owner');
+    const ownerMe = await apiJson<{ memberships: { organizationId: number }[] }>(srv.baseUrl, '/me', {
+      token: owner.token,
+    });
+    const orgId = ownerMe.data.memberships[0].organizationId;
+
+    const rolesRes = await apiJson<{
+      roles: { id: number; key: string; permissions: { id: number; key: string }[] }[];
+      permissions: { id: number; key: string }[];
+    }>(srv.baseUrl, '/tenants/roles', { token: owner.token, orgId });
+    assert.equal(rolesRes.status, 200);
+
+    const viewerRole = rolesRes.data.roles.find((r) => r.key === 'viewer')!;
+    const ownerRole = rolesRes.data.roles.find((r) => r.key === 'owner')!;
+    const permByKey = new Map(rolesRes.data.permissions.map((p) => [p.key, p.id]));
+
+    // Viewer user invited and signed in
+    await apiJson(srv.baseUrl, '/tenants/memberships', {
+      method: 'POST',
+      token: owner.token,
+      orgId,
+      body: { email: 'viewer@rbac.test', displayName: 'Viewer', roleId: viewerRole.id },
+    });
+    const viewer = mockDb.seedUserAndSignIn('viewer@rbac.test', 'Password123!', 'Viewer');
+    await apiJson(srv.baseUrl, '/me', { token: viewer.token });
+
+    // Viewer can read records, but blocked from writes and sensitive admin routes
+    assert.equal((await apiJson(srv.baseUrl, '/tenants/records', { token: viewer.token, orgId })).status, 200);
+    assert.equal(
+      (
+        await apiJson(srv.baseUrl, '/tenants/records', {
+          method: 'POST',
+          token: viewer.token,
+          orgId,
+          body: { title: 'Blocked' },
+        })
+      ).status,
+      403,
+    );
+    assert.equal((await apiJson(srv.baseUrl, '/tenants/audit', { token: viewer.token, orgId })).status, 403);
+    assert.equal((await apiJson(srv.baseUrl, '/tenants/integrations', { token: viewer.token, orgId })).status, 403);
+    assert.equal((await apiJson(srv.baseUrl, '/tenants/outbox', { token: viewer.token, orgId })).status, 403);
+    assert.equal(
+      (await apiJson(srv.baseUrl, '/tenants/security-check', { method: 'POST', token: viewer.token, orgId })).status,
+      403,
+    );
+
+    // Custom manager role with ONLY members.manage + roles.manage (NO integrations.manage / orgs.manage)
+    const hrAdminRoleRes = await apiJson<{ role: { id: number } }>(srv.baseUrl, '/tenants/roles', {
+      method: 'POST',
+      token: owner.token,
+      orgId,
+      body: {
+        name: 'Team Admin',
+        description: 'Limited admin',
+        permissionIds: [permByKey.get('members.manage')!, permByKey.get('roles.manage')!],
+      },
+    });
+    assert.equal(hrAdminRoleRes.status, 201);
+    const limitedAdminRoleId = hrAdminRoleRes.data.role.id;
+
+    const inviteSub = await apiJson<{ membership: { id: number } }>(srv.baseUrl, '/tenants/memberships', {
+      method: 'POST',
+      token: owner.token,
+      orgId,
+      body: { email: 'subadmin@rbac.test', displayName: 'SubAdmin', roleId: limitedAdminRoleId },
+    });
+    const subMembershipId = inviteSub.data.membership.id;
+    const subAdmin = mockDb.seedUserAndSignIn('subadmin@rbac.test', 'Password123!', 'SubAdmin');
+    await apiJson(srv.baseUrl, '/me', { token: subAdmin.token });
+
+    // Privilege escalation 1: SubAdmin tries to assign Owner role to themselves -> 403!
+    const escalateAssign = await apiJson<{ error: { code: string } }>(
+      srv.baseUrl,
+      `/tenants/memberships/${subMembershipId}/roles`,
+      {
+        method: 'PUT',
+        token: subAdmin.token,
+        orgId,
+        body: { roleIds: [ownerRole.id] },
+      },
+    );
+    assert.equal(escalateAssign.status, 403);
+    assert.equal(escalateAssign.data.error.code, 'PRIVILEGE_ESCALATION_DENIED');
+
+    // Privilege escalation 2: SubAdmin tries to create a role containing integrations.manage -> 403!
+    const escalateCreateRole = await apiJson<{ error: { code: string } }>(srv.baseUrl, '/tenants/roles', {
+      method: 'POST',
+      token: subAdmin.token,
+      orgId,
+      body: {
+        name: 'Rogue Role',
+        description: 'Should fail',
+        permissionIds: [permByKey.get('integrations.manage')!],
+      },
+    });
+    assert.equal(escalateCreateRole.status, 403);
+    assert.equal(escalateCreateRole.data.error.code, 'PRIVILEGE_ESCALATION_DENIED');
+
+    // Suspending viewer blocks all tenant access immediately
+    const membersList = await apiJson<{ memberships: { id: number; email: string }[] }>(
+      srv.baseUrl,
+      '/tenants/memberships',
+      { token: owner.token, orgId },
+    );
+    const viewerMembershipId = membersList.data.memberships.find((m) => m.email === 'viewer@rbac.test')!.id;
+    const suspendRes = await apiJson(srv.baseUrl, `/tenants/memberships/${viewerMembershipId}`, {
+      method: 'PATCH',
+      token: owner.token,
+      orgId,
+      body: { status: 'suspended' },
+    });
+    assert.equal(suspendRes.status, 200);
+
+    const suspendedAccess = await apiJson<{ error: { code: string } }>(srv.baseUrl, '/tenants/records', {
+      token: viewer.token,
+      orgId,
+    });
+    assert.equal(suspendedAccess.status, 403);
+    assert.equal(suspendedAccess.data.error.code, 'MEMBERSHIP_INACTIVE');
+  } finally {
+    setSupabaseAdminForTest(null);
+    await srv.close();
+  }
+});
+
+test('Priority 5: Worker reliability, concurrency claim safety, DLQ transition, and crash lease recovery', async () => {
+  const mockDb = new InMemorySupabase();
+  setSupabaseAdminForTest(mockDb.asSupabaseClient());
+  try {
+    const orgId = 101;
+    mockDb.tables.organizations.push({ id: orgId, name: 'Worker Org', slug: 'worker-org', app_profile: 'core', settings_json: {} });
+
+    // 1. Concurrent workers only deliver a pending outbox event once
+    await enqueueOutboxEvent({
+      organizationId: orgId,
+      eventType: 'record.created',
+      correlationId: 'corr-conc-1',
+      payload: { record_id: 1 },
+    });
+
+    const [r1, r2] = await Promise.all([
+      dispatchOutboxForOrganization({ organizationId: orgId }),
+      dispatchOutboxForOrganization({ organizationId: orgId }),
+    ]);
+    assert.equal(r1.completed + r2.completed, 1);
+    assert.equal(mockDb.tables.outbox_events[0].status, 'completed');
+
+    // 2. Retries and dead-letter queue transition after max_attempts
+    const insertedFailEvt = await enqueueOutboxEvent({
+      organizationId: orgId,
+      eventType: 'record.created',
+      correlationId: 'corr-dlq-1',
+      payload: { record_id: 2 },
+    });
+    const failingEvt = mockDb.tables.outbox_events.find((e) => e.id === insertedFailEvt.id)!;
+    failingEvt.max_attempts = 2;
+
+    const fail1 = await dispatchOutboxForOrganization({ organizationId: orgId, simulateFailure: true });
+    assert.equal(fail1.failed, 1);
+    assert.equal(failingEvt.status, 'failed');
+
+    // Fast-forward backoff expiry and exhaust max_attempts -> dead_letter
+    failingEvt.next_attempt_at = new Date(Date.now() - 1000).toISOString();
+    const fail2 = await dispatchOutboxForOrganization({ organizationId: orgId, simulateFailure: true });
+    assert.equal(fail2.failed, 1);
+    assert.equal(failingEvt.status, 'dead_letter');
+
+    // 3. Crashed 'processing' outbox lease recovery
+    const insertedCrashEvt = await enqueueOutboxEvent({
+      organizationId: orgId,
+      eventType: 'custom.ping',
+      correlationId: 'corr-crash-1',
+      payload: {},
+    });
+    const crashedEvt = mockDb.tables.outbox_events.find((e) => e.id === insertedCrashEvt.id)!;
+    crashedEvt.status = 'processing';
+    crashedEvt.next_attempt_at = new Date(Date.now() - 5000).toISOString();
+
+    const recoveredOutbox = await dispatchOutboxForOrganization({ organizationId: orgId });
+    assert.equal(recoveredOutbox.completed, 1);
+    assert.equal(crashedEvt.status, 'completed');
+
+    // 4. Crashed background job lease recovery & DLQ
+    const crashedJob = {
+      id: 'job-crash-1',
+      organization_id: orgId,
+      job_type: 'audit.digest',
+      idempotency_key: 'digest-1',
+      correlation_id: 'corr-job-1',
+      payload_json: { recipient: 'admin@worker.test' },
+      status: 'running',
+      attempts: 1,
+      max_attempts: 3,
+      lease_owner: 'dead-worker-1',
+      lease_expires_at: new Date(Date.now() - 10_000).toISOString(),
+      scheduled_at: new Date(Date.now() - 10_000).toISOString(),
+      created_at: new Date().toISOString(),
+    };
+    mockDb.tables.background_jobs.push(crashedJob);
+
+    const jobResult = await processBackgroundJobsForOrganization({
+      organizationId: orgId,
+      workerId: 'healthy-worker-2',
+      leaseSeconds: 30,
+    });
+    assert.equal(jobResult.reclaimed, 1);
+    assert.equal(jobResult.completed, 1);
+    assert.equal(crashedJob.status, 'completed');
+    assert.equal(crashedJob.lease_owner, 'healthy-worker-2');
+
+    // 5. Failing job transitions to failed -> dead_letter
+    const dlqJob = {
+      id: 'job-dlq-1',
+      organization_id: orgId,
+      job_type: 'audit.digest',
+      idempotency_key: 'digest-fail',
+      correlation_id: 'corr-job-dlq',
+      payload_json: { simulateFailure: true },
+      status: 'queued',
+      attempts: 0,
+      max_attempts: 2,
+      scheduled_at: new Date(Date.now() - 1000).toISOString(),
+      created_at: new Date().toISOString(),
+    };
+    mockDb.tables.background_jobs.push(dlqJob);
+
+    await processBackgroundJobsForOrganization({ organizationId: orgId });
+    assert.equal(dlqJob.status, 'failed');
+    dlqJob.scheduled_at = new Date(Date.now() - 1000).toISOString();
+    await processBackgroundJobsForOrganization({ organizationId: orgId });
+    assert.equal(dlqJob.status, 'dead_letter');
+  } finally {
+    setSupabaseAdminForTest(null);
+  }
+});
+
+test('Priority 6 & 7: Webhook HMAC signatures, secret rotation, dedup, Idempotency-Key, and email delivery/recovery', async () => {
+  const mockDb = new InMemorySupabase();
+  setSupabaseAdminForTest(mockDb.asSupabaseClient());
+  const srv = await startTestServer(createApiApp());
+  const origFetch = globalThis.fetch;
+
+  try {
+    const owner = mockDb.seedUserAndSignIn('hooks@acme.test', 'Password123!', 'Hooks Owner');
+    const me = await apiJson<{ memberships: { organizationId: number }[] }>(srv.baseUrl, '/me', {
+      token: owner.token,
+    });
+    const orgId = me.data.memberships[0].organizationId;
+
+    // SSRF rejection on webhook registration
+    const ssrfRes = await apiJson<{ error: { code: string } }>(srv.baseUrl, '/tenants/integrations', {
+      method: 'POST',
+      token: owner.token,
+      orgId,
+      body: { adapterKey: 'bad.hook', endpoint: 'http://127.0.0.1:9000/hook' },
+    });
+    assert.equal(ssrfRes.status, 400);
+
+    // Register public webhook endpoint -> receives encrypted secret
+    const intRes = await apiJson<{ integration: { id: number }; webhookSecret: string }>(
+      srv.baseUrl,
+      '/tenants/integrations',
+      {
+        method: 'POST',
+        token: owner.token,
+        orgId,
+        body: { adapterKey: 'crm.sync', endpoint: 'https://8.8.8.8/webhook' },
+      },
+    );
+    assert.equal(intRes.status, 201);
+    const integrationId = intRes.data.integration.id;
+    const initialSecret = intRes.data.webhookSecret;
+    assert.ok(initialSecret.startsWith('whsec_'));
+
+    // Rotate secret
+    const rotRes = await apiJson<{ webhookSecret: string }>(
+      srv.baseUrl,
+      `/tenants/integrations/${integrationId}/rotate-secret`,
+      { method: 'POST', token: owner.token, orgId },
+    );
+    assert.equal(rotRes.status, 200);
+    const rotatedSecret = rotRes.data.webhookSecret;
+    assert.notEqual(rotatedSecret, initialSecret);
+
+    // Idempotency-Key replay & conflict protection on record creation
+    const idemBody = { moduleKey: 'core.records', title: 'Idempotent Deal', status: 'open', dataJson: {} };
+    const id1 = await apiJson<{ record: { id: number } }>(srv.baseUrl, '/tenants/records', {
+      method: 'POST',
+      token: owner.token,
+      orgId,
+      headers: { 'Idempotency-Key': 'deal-create-key-001' },
+      body: idemBody,
+    });
+    assert.equal(id1.status, 201);
+
+    const idReplay = await apiJson<{ record: { id: number } }>(srv.baseUrl, '/tenants/records', {
+      method: 'POST',
+      token: owner.token,
+      orgId,
+      headers: { 'Idempotency-Key': 'deal-create-key-001' },
+      body: idemBody,
+    });
+    assert.equal(idReplay.status, 201);
+    assert.equal(idReplay.headers.get('x-idempotency-replayed'), 'true');
+    assert.equal(idReplay.data.record.id, id1.data.record.id);
+
+    const idConflict = await apiJson<{ error: { code: string } }>(srv.baseUrl, '/tenants/records', {
+      method: 'POST',
+      token: owner.token,
+      orgId,
+      headers: { 'Idempotency-Key': 'deal-create-key-001' },
+      body: { ...idemBody, title: 'Mutated Payload' },
+    });
+    assert.equal(idConflict.status, 409);
+    assert.equal(idConflict.data.error.code, 'IDEMPOTENCY_KEY_REUSED');
+
+    // Intercept external webhook & Resend calls via fetch stub while forwarding local API requests
+    let webhookCalls = 0;
+    let failNextWebhook = true;
+    const capturedSigs: { body: string; sig: string }[] = [];
+    let resendStatus = 503;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === 'https://8.8.8.8/webhook') {
+        webhookCalls += 1;
+        const headers = new Headers(init?.headers);
+        const body = String(init?.body ?? '');
+        capturedSigs.push({ body, sig: headers.get('X-ForgeCore-Signature') ?? '' });
+        if (failNextWebhook) {
+          return new Response('Upstream error', { status: 500, statusText: 'Internal Error' });
+        }
+        return new Response('ok', { status: 200 });
+      }
+      if (url === 'https://api.resend.com/emails') {
+        if (resendStatus === 403) {
+          return new Response('Domain not verify', { status: 403 });
+        }
+        if (resendStatus >= 500) {
+          return new Response('Server error', { status: resendStatus });
+        }
+        return new Response(JSON.stringify({ id: 'email_123' }), { status: 200 });
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    // 1st outbox dispatch fails (HTTP 500) -> marks event failed; 2nd dispatch succeeds -> verifies rotated HMAC signature!
+    const d1 = await dispatchOutboxForOrganization({ organizationId: orgId });
+    assert.equal(d1.failed, 1);
+    const pendingEvt = mockDb.tables.outbox_events.find((e) => e.status === 'failed')!;
+    pendingEvt.next_attempt_at = new Date(Date.now() - 1000).toISOString();
+
+    failNextWebhook = false;
+    const d2 = await dispatchOutboxForOrganization({ organizationId: orgId });
+    assert.equal(d2.completed, 1);
+    assert.equal(capturedSigs.length, 2);
+    assert.equal(verifyWebhookSignature(capturedSigs[1].body, capturedSigs[1].sig, rotatedSecret), true);
+    assert.equal(verifyWebhookSignature(capturedSigs[1].body, capturedSigs[1].sig, initialSecret), false);
+
+    // Duplicate protection: resetting status to pending for an already processed event suppresses duplicate webhook call
+    const callsBeforeDup = webhookCalls;
+    pendingEvt.status = 'pending';
+    pendingEvt.next_attempt_at = new Date(Date.now() - 1000).toISOString();
+    const dDup = await dispatchOutboxForOrganization({ organizationId: orgId });
+    assert.equal(dDup.skippedDuplicate, 1);
+    assert.equal(webhookCalls, callsBeforeDup);
+
+    // Email delivery without RESEND_API_KEY -> queued; with key -> failure & recovery retry
+    delete process.env.RESEND_API_KEY;
+    const queuedMail = await sendPlatformEmail({ to: 'user@acme.test', subject: 'Hello', text: 'Test' });
+    assert.equal(queuedMail.status, 'queued');
+
+    process.env.RESEND_API_KEY = 're_test_123';
+    resendStatus = 403;
+    const domainErr = await sendPlatformEmail({ to: 'user@acme.test', subject: 'Hello', text: 'Test' });
+    assert.equal(domainErr.status, 'failed');
+    assert.match(domainErr.detail, /Verify your EMAIL_FROM domain/i);
+
+    resendStatus = 503;
+    const failedNotif = await apiJson<{ notification: { id: number; status: string } }>(
+      srv.baseUrl,
+      '/tenants/notifications',
+      {
+        method: 'POST',
+        token: owner.token,
+        orgId,
+        body: { channel: 'email', recipient: 'user@acme.test', subject: 'Invoice', body: 'Attached' },
+      },
+    );
+    assert.equal(failedNotif.status, 201);
+    assert.equal(failedNotif.data.notification.status, 'failed');
+
+    // Recover email notification once provider recovers
+    resendStatus = 200;
+    const retriedNotif = await apiJson<{ notification: { status: string } }>(
+      srv.baseUrl,
+      `/tenants/notifications/${failedNotif.data.notification.id}/retry`,
+      { method: 'POST', token: owner.token, orgId },
+    );
+    assert.equal(retriedNotif.status, 200);
+    assert.equal(retriedNotif.data.notification.status, 'delivered');
+
+    // Opt-out blocks future sends and retries
+    await apiJson(srv.baseUrl, '/tenants/notifications/preferences', {
+      method: 'PUT',
+      token: owner.token,
+      orgId,
+      body: { recipient: 'user@acme.test', channel: 'email', unsubscribed: true },
+    });
+    const blockedRetry = await apiJson<{ error: { code: string } }>(
+      srv.baseUrl,
+      `/tenants/notifications/${failedNotif.data.notification.id}/retry`,
+      { method: 'POST', token: owner.token, orgId },
+    );
+    assert.equal(blockedRetry.status, 409);
+    assert.equal(blockedRetry.data.error.code, 'RECIPIENT_UNSUBSCRIBED');
+  } finally {
+    delete process.env.RESEND_API_KEY;
+    globalThis.fetch = origFetch;
+    setSupabaseAdminForTest(null);
+    await srv.close();
+  }
+});
+
+test('Priority 8, 9 & 10: Authenticated LeadFlow/HRFlow E2E workflow, health probes, and backup/restore round-trip', async () => {
+  const mockDb = new InMemorySupabase();
+  setSupabaseAdminForTest(mockDb.asSupabaseClient());
+  const srv = await startTestServer(createApiApp());
+  try {
+    const owner = mockDb.seedUserAndSignIn('founder@workflows.test', 'Password123!', 'Founder');
+    await apiJson(srv.baseUrl, '/me', { token: owner.token });
+
+    // Create LeadFlow org and HRFlow org
+    const leadOrgRes = await apiJson<{ organization: { id: number } }>(srv.baseUrl, '/organizations', {
+      method: 'POST',
+      token: owner.token,
+      body: { name: 'Northwind HVAC', appProfile: 'leadflow' },
+    });
+    assert.equal(leadOrgRes.status, 201);
+    const leadOrgId = leadOrgRes.data.organization.id;
+
+    const hrOrgRes = await apiJson<{ organization: { id: number } }>(srv.baseUrl, '/organizations', {
+      method: 'POST',
+      token: owner.token,
+      body: { name: 'Northwind People', appProfile: 'hrflow' },
+    });
+    assert.equal(hrOrgRes.status, 201);
+    const hrOrgId = hrOrgRes.data.organization.id;
+
+    // Invite estimator to LeadFlow org & verify invite claim on first /me
+    const rolesRes = await apiJson<{ roles: { id: number; key: string }[] }>(
+      srv.baseUrl,
+      '/tenants/roles',
+      { token: owner.token, orgId: leadOrgId },
+    );
+    const operatorRoleId = rolesRes.data.roles.find((r) => r.key === 'operator')!.id;
+    await apiJson(srv.baseUrl, '/tenants/memberships', {
+      method: 'POST',
+      token: owner.token,
+      orgId: leadOrgId,
+      body: { email: 'estimator@workflows.test', displayName: 'Est', roleId: operatorRoleId },
+    });
+    const estimator = mockDb.seedUserAndSignIn('estimator@workflows.test', 'Password123!', 'Est');
+    const estMe = await apiJson<{ memberships: { organizationId: number; status: string }[] }>(
+      srv.baseUrl,
+      '/me',
+      { token: estimator.token },
+    );
+    assert.equal(estMe.data.memberships.find((m) => m.organizationId === leadOrgId)?.status, 'active');
+
+    // Create LeadFlow lead assigned to estimator -> triggers outbox & notification; progress stage -> won
+    const leadRes = await apiJson<{ record: { id: number } }>(srv.baseUrl, '/tenants/records', {
+      method: 'POST',
+      token: owner.token,
+      orgId: leadOrgId,
+      body: {
+        moduleKey: 'variation.leadflow',
+        title: 'Chiller Retrofit #99',
+        status: 'new',
+        dataJson: { assigneeEmail: 'estimator@workflows.test', estimatedValue: 18500 },
+      },
+    });
+    assert.equal(leadRes.status, 201);
+    const leadId = leadRes.data.record.id;
+
+    const stageRes = await apiJson<{ record: { status: string } }>(
+      srv.baseUrl,
+      `/tenants/records/${leadId}`,
+      {
+        method: 'PATCH',
+        token: estimator.token,
+        orgId: leadOrgId,
+        body: { status: 'won' },
+      },
+    );
+    assert.equal(stageRes.status, 200);
+    assert.equal(stageRes.data.record.status, 'won');
+
+    // Create HRFlow leave record in hrOrgId -> verify strict tenant separation
+    const hrRec = await apiJson<{ record: { id: number } }>(srv.baseUrl, '/tenants/records', {
+      method: 'POST',
+      token: owner.token,
+      orgId: hrOrgId,
+      body: {
+        moduleKey: 'variation.hrflow',
+        title: 'Annual Leave — Priya',
+        status: 'submitted',
+        dataJson: { department: 'Engineering' },
+      },
+    });
+    assert.equal(hrRec.status, 201);
+
+    const leadList = await apiJson<{ records: { title: string }[] }>(srv.baseUrl, '/tenants/records', {
+      token: owner.token,
+      orgId: leadOrgId,
+    });
+    assert.equal(leadList.data.records.some((r) => r.title === 'Annual Leave — Priya'), false);
+
+    // Priority 9: OpenAPI + liveness/startup/readiness health endpoints
+    const liveRes = await apiJson<{ status: string }>(srv.baseUrl, '/health/live');
+    assert.equal(liveRes.status, 200);
+    assert.equal(liveRes.data.status, 'alive');
+
+    const startupRes = await apiJson<{ status: string }>(srv.baseUrl, '/health/startup');
+    assert.equal(startupRes.status, 200);
+    assert.equal(startupRes.data.status, 'started');
+
+    const specRes = await apiJson<{ paths: Record<string, unknown> }>(srv.baseUrl, '/openapi.json');
+    assert.equal(specRes.status, 200);
+    assert.ok(specRes.data.paths['/tenants/notifications/{notificationId}/retry']);
+
+    // Priority 10: Backup export (JSON & CSV) + Restore deduplication & quota enforcement
+    const jsonExport = await apiJson<{ records: { title: string }[]; modules: unknown[] }>(
+      srv.baseUrl,
+      '/tenants/export?format=json',
+      { token: owner.token, orgId: leadOrgId },
+    );
+    assert.equal(jsonExport.status, 200);
+    assert.ok(jsonExport.data.records.some((r) => r.title === 'Chiller Retrofit #99'));
+
+    const csvRes = await fetch(`${srv.baseUrl}/api/v1/tenants/export?format=csv`, {
+      headers: { Authorization: `Bearer ${owner.token}`, 'X-Organization-Id': String(leadOrgId) },
+    });
+    assert.equal(csvRes.status, 200);
+    assert.match(await csvRes.text(), /Chiller Retrofit #99/);
+
+    // Restore snapshot containing 1 duplicate + 1 new record
+    const restoreRes = await apiJson<{
+      recordsRestored: number;
+      skippedDuplicates: number;
+    }>(srv.baseUrl, '/tenants/import', {
+      method: 'POST',
+      token: owner.token,
+      orgId: leadOrgId,
+      body: {
+        records: [
+          ...jsonExport.data.records,
+          { moduleKey: 'variation.leadflow', title: 'Restored Historical Lead', status: 'qualified', dataJson: {} },
+        ],
+        modules: jsonExport.data.modules,
+      },
+    });
+    assert.equal(restoreRes.status, 201);
+    assert.equal(restoreRes.data.recordsRestored, 1);
+    assert.equal(restoreRes.data.skippedDuplicates, jsonExport.data.records.length);
+
+    // Audit trail captured export & restore
+    const auditRes = await apiJson<{ auditLogs: { action: string }[] }>(srv.baseUrl, '/tenants/audit', {
+      token: owner.token,
+      orgId: leadOrgId,
+    });
+    assert.ok(auditRes.data.auditLogs.some((a) => a.action === 'TENANT_DATA_RESTORED'));
+
+    // Multi-org context switching & permission isolation between LeadFlow (estimator) and HRFlow (no access)
+    const estimatorForbiddenInHr = await apiJson<{ error: { code: string } }>(
+      srv.baseUrl,
+      '/tenants/records',
+      { token: estimator.token, orgId: hrOrgId },
+    );
+    assert.equal(estimatorForbiddenInHr.status, 403);
+    assert.equal(estimatorForbiddenInHr.data.error.code, 'TENANT_ACCESS_DENIED');
+
+    // Background job idempotency preserves 'completed' state without resetting to 'queued'
+    const j1 = await apiJson<{ job: { id: string; status: string } }>(srv.baseUrl, '/tenants/jobs', {
+      method: 'POST',
+      token: owner.token,
+      orgId: leadOrgId,
+      body: { jobType: 'audit.digest', idempotencyKey: 'digest-idem-unique-1', payload: { recipient: 'ops@workflows.test' } },
+    });
+    assert.equal(j1.status, 201);
+    assert.equal(j1.data.job.status, 'completed');
+
+    const j2 = await apiJson<{ job: { id: string; status: string } }>(srv.baseUrl, '/tenants/jobs', {
+      method: 'POST',
+      token: owner.token,
+      orgId: leadOrgId,
+      body: { jobType: 'audit.digest', idempotencyKey: 'digest-idem-unique-1', payload: { recipient: 'ops@workflows.test' } },
+    });
+    assert.equal(j2.status, 200);
+    assert.equal(j2.headers.get('x-idempotency-replayed'), 'true');
+    assert.equal(j2.data.job.id, j1.data.job.id);
+    assert.equal(j2.data.job.status, 'completed');
+  } finally {
+    setSupabaseAdminForTest(null);
+    await srv.close();
+  }
+});
+
+test('Phase 1 Final Hardening: owner-role protection, last-owner guard, param validation, backoff retry reset, and soft-delete quota accuracy', async () => {
+  const mockDb = new InMemorySupabase();
+  setSupabaseAdminForTest(mockDb.asSupabaseClient());
+  const srv = await startTestServer(createApiApp());
+  try {
+    const owner = mockDb.seedUserAndSignIn('hardening@acme.test', 'Password123!', 'Owner');
+    const me = await apiJson<{ memberships: { membershipId: number; organizationId: number }[] }>(
+      srv.baseUrl,
+      '/me',
+      { token: owner.token },
+    );
+    const orgId = me.data.memberships[0].organizationId;
+    const ownerMembershipId = me.data.memberships[0].membershipId;
+
+    const rolesRes = await apiJson<{ roles: { id: number; key: string }[] }>(
+      srv.baseUrl,
+      '/tenants/roles',
+      { token: owner.token, orgId },
+    );
+    const ownerRoleId = rolesRes.data.roles.find((r) => r.key === 'owner')!.id;
+    const viewerRoleId = rolesRes.data.roles.find((r) => r.key === 'viewer')!.id;
+
+    // 1. Built-in owner role cannot be modified via PUT /roles/:roleId
+    const mutateOwnerRole = await apiJson<{ error: { code: string } }>(
+      srv.baseUrl,
+      `/tenants/roles/${ownerRoleId}`,
+      {
+        method: 'PUT',
+        token: owner.token,
+        orgId,
+        body: { name: 'Sabotaged Owner', description: 'Nope', permissionIds: [] },
+      },
+    );
+    assert.equal(mutateOwnerRole.status, 400);
+    assert.equal(mutateOwnerRole.data.error.code, 'VALIDATION_ERROR');
+
+    // 2. Nonexistent permission IDs rejected with 400 instead of silently ignored
+    const badPermRole = await apiJson<{ error: { code: string } }>(srv.baseUrl, '/tenants/roles', {
+      method: 'POST',
+      token: owner.token,
+      orgId,
+      body: { name: 'Bad Perm Role', description: 'Invalid perm', permissionIds: [999999] },
+    });
+    assert.equal(badPermRole.status, 400);
+    assert.equal(badPermRole.data.error.code, 'VALIDATION_ERROR');
+
+    // 3. Last active owner cannot be demoted off the owner role
+    const demoteLastOwner = await apiJson<{ error: { code: string } }>(
+      srv.baseUrl,
+      `/tenants/memberships/${ownerMembershipId}/roles`,
+      {
+        method: 'PUT',
+        token: owner.token,
+        orgId,
+        body: { roleIds: [viewerRoleId] },
+      },
+    );
+    assert.equal(demoteLastOwner.status, 400);
+    assert.equal(demoteLastOwner.data.error.code, 'LAST_OWNER_PROTECTED');
+
+    // 4. Invalid numeric route IDs return clean 400 VALIDATION_ERROR instead of 500
+    for (const [method, route, body] of [
+      ['PATCH', '/tenants/records/not-a-number', { title: 'x' }],
+      ['DELETE', '/tenants/records/not-a-number', undefined],
+      ['POST', '/tenants/integrations/abc/test', undefined],
+      ['POST', '/tenants/notifications/abc/retry', undefined],
+      ['POST', '/tenants/outbox/abc/retry', undefined],
+      ['PATCH', '/tenants/memberships/abc', { status: 'suspended' }],
+    ] as const) {
+      const badParamRes = await apiJson<{ error: { code: string } }>(srv.baseUrl, route, {
+        method,
+        token: owner.token,
+        orgId,
+        body,
+      });
+      assert.equal(badParamRes.status, 400, `Expected 400 for ${method} ${route}`);
+      assert.equal(badParamRes.data.error.code, 'VALIDATION_ERROR');
+    }
+
+    // 5. Manual outbox retry clears future exponential backoff timestamp and dispatches immediately
+    const futureEvt = await enqueueOutboxEvent({
+      organizationId: orgId,
+      eventType: 'custom.manual_retry',
+      correlationId: 'corr-manual-1',
+      payload: {},
+    });
+    const dbEvt = mockDb.tables.outbox_events.find((e) => e.id === futureEvt.id)!;
+    dbEvt.status = 'failed';
+    dbEvt.next_attempt_at = new Date(Date.now() + 60_000).toISOString();
+
+    const retryOutbox = await apiJson<{ result: { completed: number } }>(
+      srv.baseUrl,
+      `/tenants/outbox/${futureEvt.id}/retry`,
+      { method: 'POST', token: owner.token, orgId },
+    );
+    assert.equal(retryOutbox.status, 200);
+    assert.equal(retryOutbox.data.result.completed, 1);
+
+    // 6. Soft-deleted records do not count against active maxRecords quota or export
+    await apiJson(srv.baseUrl, '/tenants/organization', {
+      method: 'PATCH',
+      token: owner.token,
+      orgId,
+      body: { quotas: { maxMembers: 25, maxRecords: 2, maxApiKeys: 5 } },
+    });
+    // Org starter already created 1 active record; inject 1 soft-deleted record
+    mockDb.tables.tenant_records.push({
+      id: 9999,
+      organization_id: orgId,
+      module_key: 'core.records',
+      title: 'Soft Deleted Old Row',
+      status: 'open',
+      data_json: {},
+      created_by_uid: owner.uid,
+      deleted_at: new Date().toISOString(),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    });
+    const underQuotaRes = await apiJson<{ record: { id: number } }>(srv.baseUrl, '/tenants/records', {
+      method: 'POST',
+      token: owner.token,
+      orgId,
+      body: { moduleKey: 'core.records', title: 'Active Record #2', status: 'open', dataJson: {} },
+    });
+    assert.equal(underQuotaRes.status, 201);
+
+    const exportJson = await apiJson<{ records: { title: string }[] }>(
+      srv.baseUrl,
+      '/tenants/export?format=json',
+      { token: owner.token, orgId },
+    );
+    assert.equal(exportJson.data.records.some((r) => r.title === 'Soft Deleted Old Row'), false);
+
+    // 7. Operator (records.write without orgs.manage) cannot overwrite tenant_modules via POST /tenants/import
+    const operatorRoleId = rolesRes.data.roles.find((r) => r.key === 'operator')!.id;
+    await apiJson(srv.baseUrl, '/tenants/memberships', {
+      method: 'POST',
+      token: owner.token,
+      orgId,
+      body: { email: 'op@acme.test', displayName: 'Op', roleId: operatorRoleId },
+    });
+    const opUser = mockDb.seedUserAndSignIn('op@acme.test', 'Password123!', 'Op');
+    await apiJson(srv.baseUrl, '/me', { token: opUser.token });
+
+    const importModEscalate = await apiJson<{ error: { code: string } }>(
+      srv.baseUrl,
+      '/tenants/import',
+      {
+        method: 'POST',
+        token: opUser.token,
+        orgId,
+        body: {
+          records: [],
+          modules: [{ moduleKey: 'variation.hrflow', enabled: true }],
+        },
+      },
+    );
+    assert.equal(importModEscalate.status, 403);
+    assert.equal(importModEscalate.data.error.code, 'FORBIDDEN');
+  } finally {
+    setSupabaseAdminForTest(null);
+    await srv.close();
+  }
+});

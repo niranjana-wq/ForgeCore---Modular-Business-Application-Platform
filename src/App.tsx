@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { User } from '@supabase/supabase-js';
 import {
   Activity,
@@ -23,9 +23,11 @@ import {
   forgeCoreClient,
   ForgeCoreApiError,
   type AuditLogEntry,
+  type BackgroundJobEntry,
   type IntegrationEntry,
   type MembershipSummary,
   type NotificationEntry,
+  type NotificationPreferenceEntry,
   type OrganizationMember,
   type OutboxEventEntry,
   type PermissionDefinition,
@@ -37,30 +39,14 @@ import {
 } from './packages/forgecore-api-client/index.ts';
 import { Button, ErrorBanner, LoadingRows } from './packages/forgecore-ui/index.tsx';
 import { AppShell, type ShellNavItem } from './packages/forgecore-app-shell/index.tsx';
-const AuthLandingView = lazy(() =>
-  import('./views/AuthLandingView.tsx').then((m) => ({ default: m.AuthLandingView })),
-);
-const OverviewView = lazy(() =>
-  import('./views/OverviewView.tsx').then((m) => ({ default: m.OverviewView })),
-);
-const OrganizationsView = lazy(() =>
-  import('./views/OrganizationsView.tsx').then((m) => ({ default: m.OrganizationsView })),
-);
-const AccessControlView = lazy(() =>
-  import('./views/AccessControlView.tsx').then((m) => ({ default: m.AccessControlView })),
-);
-const RecordsVariationView = lazy(() =>
-  import('./views/RecordsVariationView.tsx').then((m) => ({ default: m.RecordsVariationView })),
-);
-const OutboxIntegrationsView = lazy(() =>
-  import('./views/OutboxIntegrationsView.tsx').then((m) => ({ default: m.OutboxIntegrationsView })),
-);
-const AuditSecurityView = lazy(() =>
-  import('./views/AuditSecurityView.tsx').then((m) => ({ default: m.AuditSecurityView })),
-);
-const AccountSettingsView = lazy(() =>
-  import('./views/AccountSettingsView.tsx').then((m) => ({ default: m.AccountSettingsView })),
-);
+import { AuthLandingView } from './views/AuthLandingView.tsx';
+import { OverviewView } from './views/OverviewView.tsx';
+import { OrganizationsView } from './views/OrganizationsView.tsx';
+import { AccessControlView } from './views/AccessControlView.tsx';
+import { RecordsVariationView } from './views/RecordsVariationView.tsx';
+import { OutboxIntegrationsView } from './views/OutboxIntegrationsView.tsx';
+import { AuditSecurityView } from './views/AuditSecurityView.tsx';
+import { AccountSettingsView } from './views/AccountSettingsView.tsx';
 
 type NavId = 'overview' | 'organizations' | 'access' | 'records' | 'outbox' | 'security' | 'account';
 
@@ -83,9 +69,6 @@ export function App() {
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [recoveryNotice, setRecoveryNotice] = useState<string | null>(null);
 
-  const [isOffline, setIsOffline] = useState<boolean>(() =>
-    typeof navigator !== 'undefined' ? !navigator.onLine : false,
-  );
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     if (typeof window !== 'undefined' && window.matchMedia) {
       return window.matchMedia('(prefers-color-scheme: dark)').matches;
@@ -109,22 +92,17 @@ export function App() {
   const [records, setRecords] = useState<TenantRecord[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [outbox, setOutbox] = useState<OutboxEventEntry[]>([]);
+  const [jobs, setJobs] = useState<BackgroundJobEntry[]>([]);
+  const [jobsMigrationRequired, setJobsMigrationRequired] = useState(false);
   const [notifications, setNotifications] = useState<NotificationEntry[]>([]);
+  const [notificationPreferences, setNotificationPreferences] = useState<
+    NotificationPreferenceEntry[]
+  >([]);
+  const [prefsMigrationRequired, setPrefsMigrationRequired] = useState(false);
   const [integrations, setIntegrations] = useState<IntegrationEntry[]>([]);
   const [apiKeys, setApiKeys] = useState<TenantApiKey[]>([]);
   const [apiKeysMigrationRequired, setApiKeysMigrationRequired] = useState(false);
   const [securityResult, setSecurityResult] = useState<SecurityCheckResult | null>(null);
-
-  useEffect(() => {
-    const onOnline = () => setIsOffline(false);
-    const onOffline = () => setIsOffline(true);
-    window.addEventListener('online', onOnline);
-    window.addEventListener('offline', onOffline);
-    return () => {
-      window.removeEventListener('online', onOnline);
-      window.removeEventListener('offline', onOffline);
-    };
-  }, []);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -218,19 +196,24 @@ export function App() {
       setErrorState(null);
       try {
         const [membersRes, rolesRes, modulesRes, recordsRes] = await Promise.all([
-          forgeCoreClient.getMemberships(),
-          forgeCoreClient.getRoles(),
+          forgeCoreClient.getMemberships().catch(() => ({ memberships: [] })),
+          forgeCoreClient.getRoles().catch(() => ({ roles: [], permissions: [] })),
           forgeCoreClient.getModules(),
           forgeCoreClient.getRecords(),
         ]);
 
-        const [auditRes, outboxRes, notifRes, intRes, apiKeysRes] = await Promise.all([
-          forgeCoreClient.getAuditLogs(),
-          forgeCoreClient.getOutbox(),
-          forgeCoreClient.getNotifications(),
-          forgeCoreClient.getIntegrations(),
-          forgeCoreClient.getApiKeys().catch(() => ({ apiKeys: [], migrationRequired: false })),
-        ]);
+        const [auditRes, outboxRes, jobsRes, notifRes, prefsRes, intRes, apiKeysRes] =
+          await Promise.all([
+            forgeCoreClient.getAuditLogs().catch(() => ({ auditLogs: [] })),
+            forgeCoreClient.getOutbox().catch(() => ({ events: [] })),
+            forgeCoreClient.getJobs().catch(() => ({ jobs: [], migrationRequired: false })),
+            forgeCoreClient.getNotifications().catch(() => ({ notifications: [] })),
+            forgeCoreClient
+              .getNotificationPreferences()
+              .catch(() => ({ preferences: [], migrationRequired: false })),
+            forgeCoreClient.getIntegrations().catch(() => ({ integrations: [] })),
+            forgeCoreClient.getApiKeys().catch(() => ({ apiKeys: [], migrationRequired: false })),
+          ]);
 
         setMembers(membersRes.memberships);
         setRoles(rolesRes.roles);
@@ -239,7 +222,11 @@ export function App() {
         setRecords(recordsRes.records);
         setAuditLogs(auditRes.auditLogs);
         setOutbox(outboxRes.events);
+        setJobs(jobsRes.jobs);
+        setJobsMigrationRequired(jobsRes.migrationRequired);
         setNotifications(notifRes.notifications);
+        setNotificationPreferences(prefsRes.preferences);
+        setPrefsMigrationRequired(prefsRes.migrationRequired);
         setIntegrations(intRes.integrations);
         setApiKeys(apiKeysRes.apiKeys);
         setApiKeysMigrationRequired(apiKeysRes.migrationRequired);
@@ -470,6 +457,15 @@ export function App() {
     }
   };
 
+  const handleDeleteModule = async (moduleKey: string) => {
+    try {
+      await forgeCoreClient.deleteModule(moduleKey);
+      if (activeOrgId) await loadTenantBundle(activeOrgId);
+    } catch (err) {
+      handleApiError(err);
+    }
+  };
+
   const handleSaveModuleSchema = async (
     moduleKey: string,
     payload: {
@@ -544,6 +540,33 @@ export function App() {
     }
   };
 
+  const handleEnqueueJob = async (payload: { jobType: string; runImmediately?: boolean }) => {
+    try {
+      await forgeCoreClient.enqueueJob(payload);
+      if (activeOrgId) await loadTenantBundle(activeOrgId);
+    } catch (err) {
+      handleApiError(err);
+    }
+  };
+
+  const handleCancelJob = async (jobId: string) => {
+    try {
+      await forgeCoreClient.cancelJob(jobId);
+      if (activeOrgId) await loadTenantBundle(activeOrgId);
+    } catch (err) {
+      handleApiError(err);
+    }
+  };
+
+  const handleRetryJob = async (jobId: string) => {
+    try {
+      await forgeCoreClient.retryJob(jobId);
+      if (activeOrgId) await loadTenantBundle(activeOrgId);
+    } catch (err) {
+      handleApiError(err);
+    }
+  };
+
   const handleSendNotification = async (payload: {
     channel: 'in-app' | 'email';
     recipient: string;
@@ -558,9 +581,44 @@ export function App() {
     }
   };
 
+  const handleSetNotificationPreference = async (payload: {
+    recipient: string;
+    channel: 'in-app' | 'email' | 'sms';
+    unsubscribed: boolean;
+  }) => {
+    try {
+      await forgeCoreClient.setNotificationPreference(payload);
+      if (activeOrgId) await loadTenantBundle(activeOrgId);
+    } catch (err) {
+      handleApiError(err);
+    }
+  };
+
   const handleRegisterIntegration = async (adapterKey: string, endpoint: string) => {
     try {
-      await forgeCoreClient.registerIntegration({ adapterKey, endpoint });
+      const res = await forgeCoreClient.registerIntegration({ adapterKey, endpoint });
+      if (activeOrgId) await loadTenantBundle(activeOrgId);
+      return res;
+    } catch (err) {
+      handleApiError(err);
+      return null;
+    }
+  };
+
+  const handleRotateIntegrationSecret = async (integrationId: number) => {
+    try {
+      const res = await forgeCoreClient.rotateIntegrationSecret(integrationId);
+      if (activeOrgId) await loadTenantBundle(activeOrgId);
+      return res;
+    } catch (err) {
+      handleApiError(err);
+      return null;
+    }
+  };
+
+  const handleDeleteIntegration = async (integrationId: number) => {
+    try {
+      await forgeCoreClient.deleteIntegration(integrationId);
       if (activeOrgId) await loadTenantBundle(activeOrgId);
     } catch (err) {
       handleApiError(err);
@@ -659,20 +717,18 @@ export function App() {
 
   if (!authUser) {
     return (
-      <Suspense fallback={<div className="mx-auto max-w-xl p-8"><LoadingRows count={4} /></div>}>
-        <AuthLandingView
-          darkMode={darkMode}
-          onToggleDarkMode={() => setDarkMode((d) => !d)}
-          supabaseConfigured={supabaseConfigured}
-          authBusy={authBusy}
-          noticeMessage={authNotice}
-          errorState={errorState}
-          onDismissError={() => setErrorState(null)}
-          onSignIn={handleSignIn}
-          onSignUp={handleSignUp}
-          onRequestPasswordReset={handleRequestPasswordReset}
-        />
-      </Suspense>
+      <AuthLandingView
+        darkMode={darkMode}
+        onToggleDarkMode={() => setDarkMode((d) => !d)}
+        supabaseConfigured={supabaseConfigured}
+        authBusy={authBusy}
+        noticeMessage={authNotice}
+        errorState={errorState}
+        onDismissError={() => setErrorState(null)}
+        onSignIn={handleSignIn}
+        onSignUp={handleSignUp}
+        onRequestPasswordReset={handleRequestPasswordReset}
+      />
     );
   }
 
@@ -691,7 +747,10 @@ export function App() {
       userEmail={authUser.email ?? authUser.id}
       darkMode={darkMode}
       onToggleDarkMode={() => setDarkMode((d) => !d)}
-      onSignOut={() => logOut()}
+      onSignOut={async () => {
+        await forgeCoreClient.revokeCurrentSession().catch(() => undefined);
+        await logOut();
+      }}
       primaryAction={
         <Button
           size="sm"
@@ -705,22 +764,6 @@ export function App() {
       }
     >
       <div className="space-y-5">
-        {isOffline && (
-          <div
-            role="status"
-            aria-live="polite"
-            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-700 dark:text-amber-300"
-          >
-            <span>You appear to be offline. Changes cannot be synced until connectivity is restored.</span>
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() => (activeOrgId ? loadTenantBundle(activeOrgId) : loadAuthenticatedContext())}
-            >
-              Retry connection
-            </Button>
-          </div>
-        )}
         {errorState && (
           <ErrorBanner
             message={errorState.message}
@@ -748,89 +791,96 @@ export function App() {
           </div>
         ) : !activeMembership ? (
           <LoadingRows count={4} />
+        ) : activeNav === 'overview' ? (
+          <OverviewView
+            activeMembership={activeMembership}
+            membersCount={members.length}
+            apiKeysCount={apiKeys.filter((k) => !k.revokedAt).length}
+            modules={modules}
+            records={records}
+            outbox={outbox}
+            auditLogs={auditLogs}
+            onCreateOrganization={handleCreateOrg}
+            onNavigate={(s) => setActiveNav(s as NavId)}
+          />
+        ) : activeNav === 'organizations' ? (
+          <OrganizationsView
+            key={activeMembership.organizationId}
+            activeMembership={activeMembership}
+            members={members}
+            roles={roles}
+            onUpdateOrg={handleUpdateOrg}
+            onInviteMember={handleInviteMember}
+            onChangeMemberStatus={handleChangeMemberStatus}
+            onChangeMemberRole={handleChangeMemberRole}
+            onRemoveMember={handleRemoveMember}
+          />
+        ) : activeNav === 'access' ? (
+          <AccessControlView
+            roles={roles}
+            permissions={permissions}
+            onCreateRole={handleCreateRole}
+            onUpdateRole={handleUpdateRole}
+            onDeleteRole={handleDeleteRole}
+            onRegisterPermission={handleRegisterPermission}
+          />
+        ) : activeNav === 'records' ? (
+          <RecordsVariationView
+            modules={modules}
+            records={records}
+            members={members}
+            currentUserEmail={authUser.email ?? ''}
+            onToggleModule={handleToggleModule}
+            onCreateModule={handleCreateModule}
+            onDeleteModule={handleDeleteModule}
+            onSaveModuleSchema={handleSaveModuleSchema}
+            onCreateRecord={handleCreateRecord}
+            onUpdateRecord={handleUpdateRecord}
+            onUpdateRecordStatus={handleUpdateRecordStatus}
+            onDeleteRecord={handleDeleteRecord}
+          />
+        ) : activeNav === 'outbox' ? (
+          <OutboxIntegrationsView
+            events={outbox}
+            jobs={jobs}
+            jobsMigrationRequired={jobsMigrationRequired}
+            notifications={notifications}
+            notificationPreferences={notificationPreferences}
+            prefsMigrationRequired={prefsMigrationRequired}
+            integrations={integrations}
+            onDispatchOutbox={handleDispatchOutbox}
+            onRetryEvent={handleRetryOutboxEvent}
+            onEnqueueJob={handleEnqueueJob}
+            onCancelJob={handleCancelJob}
+            onRetryJob={handleRetryJob}
+            onSendNotification={handleSendNotification}
+            onSetNotificationPreference={handleSetNotificationPreference}
+            onRegisterIntegration={handleRegisterIntegration}
+            onRotateIntegrationSecret={handleRotateIntegrationSecret}
+            onDeleteIntegration={handleDeleteIntegration}
+            onTestIntegration={handleTestIntegration}
+          />
+        ) : activeNav === 'account' ? (
+          <AccountSettingsView
+            email={authUser.email ?? authUser.id}
+            initialDisplayName={userDisplayName || authUser.email?.split('@')[0] || ''}
+            recoveryNotice={recoveryNotice}
+            onUpdateProfile={handleUpdateProfile}
+            onUpdatePassword={handleUpdatePassword}
+          />
         ) : (
-          <Suspense fallback={<LoadingRows count={5} />}>
-            {activeNav === 'overview' ? (
-              <OverviewView
-                activeMembership={activeMembership}
-                membersCount={members.length}
-                apiKeysCount={apiKeys.filter((k) => !k.revokedAt).length}
-                modules={modules}
-                records={records}
-                outbox={outbox}
-                auditLogs={auditLogs}
-                onCreateOrganization={handleCreateOrg}
-                onNavigate={(s) => setActiveNav(s as NavId)}
-              />
-            ) : activeNav === 'organizations' ? (
-              <OrganizationsView
-                key={activeMembership.organizationId}
-                activeMembership={activeMembership}
-                members={members}
-                roles={roles}
-                onUpdateOrg={handleUpdateOrg}
-                onInviteMember={handleInviteMember}
-                onChangeMemberStatus={handleChangeMemberStatus}
-                onChangeMemberRole={handleChangeMemberRole}
-                onRemoveMember={handleRemoveMember}
-              />
-            ) : activeNav === 'access' ? (
-              <AccessControlView
-                roles={roles}
-                permissions={permissions}
-                onCreateRole={handleCreateRole}
-                onUpdateRole={handleUpdateRole}
-                onDeleteRole={handleDeleteRole}
-                onRegisterPermission={handleRegisterPermission}
-              />
-            ) : activeNav === 'records' ? (
-              <RecordsVariationView
-                modules={modules}
-                records={records}
-                members={members}
-                currentUserEmail={authUser.email ?? ''}
-                onToggleModule={handleToggleModule}
-                onCreateModule={handleCreateModule}
-                onSaveModuleSchema={handleSaveModuleSchema}
-                onCreateRecord={handleCreateRecord}
-                onUpdateRecord={handleUpdateRecord}
-                onUpdateRecordStatus={handleUpdateRecordStatus}
-                onDeleteRecord={handleDeleteRecord}
-              />
-            ) : activeNav === 'outbox' ? (
-              <OutboxIntegrationsView
-                events={outbox}
-                notifications={notifications}
-                integrations={integrations}
-                onDispatchOutbox={handleDispatchOutbox}
-                onRetryEvent={handleRetryOutboxEvent}
-                onSendNotification={handleSendNotification}
-                onRegisterIntegration={handleRegisterIntegration}
-                onTestIntegration={handleTestIntegration}
-              />
-            ) : activeNav === 'account' ? (
-              <AccountSettingsView
-                email={authUser.email ?? authUser.id}
-                initialDisplayName={userDisplayName || authUser.email?.split('@')[0] || ''}
-                recoveryNotice={recoveryNotice}
-                onUpdateProfile={handleUpdateProfile}
-                onUpdatePassword={handleUpdatePassword}
-              />
-            ) : (
-              <AuditSecurityView
-                auditLogs={auditLogs}
-                permissions={permissions}
-                apiKeys={apiKeys}
-                apiKeysMigrationRequired={apiKeysMigrationRequired}
-                securityResult={securityResult}
-                onRunSecurityCheck={handleRunSecurityCheck}
-                onExportData={handleExportData}
-                onImportData={handleImportData}
-                onCreateApiKey={handleCreateApiKey}
-                onRevokeApiKey={handleRevokeApiKey}
-              />
-            )}
-          </Suspense>
+          <AuditSecurityView
+            auditLogs={auditLogs}
+            permissions={permissions}
+            apiKeys={apiKeys}
+            apiKeysMigrationRequired={apiKeysMigrationRequired}
+            securityResult={securityResult}
+            onRunSecurityCheck={handleRunSecurityCheck}
+            onExportData={handleExportData}
+            onImportData={handleImportData}
+            onCreateApiKey={handleCreateApiKey}
+            onRevokeApiKey={handleRevokeApiKey}
+          />
         )}
       </div>
     </AppShell>

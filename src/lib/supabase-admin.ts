@@ -32,12 +32,18 @@ export function getPublicSupabaseConfig() {
 }
 
 export function isSupabaseServerConfigured(): boolean {
+  if (cachedAdminClient) return true;
   const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
   const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
   return Boolean(url && serviceKey);
 }
 
+export function setSupabaseAdminForTest(client: SupabaseClient | null): void {
+  cachedAdminClient = client;
+}
+
 export function getServiceKeyRoleWarning(): string | null {
+  if (cachedAdminClient) return null;
   const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
   if (!serviceKey) return 'SUPABASE_SERVICE_ROLE_KEY is missing.';
   const role = decodeJwtRole(serviceKey);

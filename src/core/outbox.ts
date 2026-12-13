@@ -1,6 +1,28 @@
 import crypto from 'node:crypto';
 import { getSupabaseAdmin, isSupabaseServerConfigured } from '../lib/supabase-admin.ts';
-import { assertPublicWebhookTarget, signWebhookPayload } from './security.ts';
+import {
+  assertPublicWebhookTarget,
+  decryptCredential,
+  signWebhookPayload,
+} from './security.ts';
+
+function computeBackoffMs(attempt: number): number {
+  const base = Math.min(60_000, 1000 * 2 ** Math.max(0, attempt - 1));
+  return base;
+}
+
+function resolveAdapterSigningSecret(adapter: Record<string, unknown>): string | undefined {
+  const encrypted = adapter.credentials_encrypted;
+  if (typeof encrypted !== 'string' || !encrypted.trim()) return undefined;
+  try {
+    const parsed = JSON.parse(decryptCredential(encrypted)) as { webhookSecret?: string };
+    return typeof parsed.webhookSecret === 'string' && parsed.webhookSecret.trim()
+      ? parsed.webhookSecret.trim()
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export async function enqueueOutboxEvent(params: {
   organizationId: number;
@@ -36,6 +58,7 @@ async function deliverWebhookEvent(params: {
   correlationId: string;
   organizationId: number;
   payload: Record<string, unknown>;
+  signingSecret?: string;
 }): Promise<{ ok: boolean; detail: string }> {
   try {
     await assertPublicWebhookTarget(params.endpoint);
@@ -47,7 +70,7 @@ async function deliverWebhookEvent(params: {
       timestamp: new Date().toISOString(),
       payload: params.payload,
     });
-    const signature = signWebhookPayload(body);
+    const signature = signWebhookPayload(body, params.signingSecret);
 
     const res = await fetch(params.endpoint, {
       method: 'POST',
@@ -116,6 +139,7 @@ export async function testIntegrationAdapter(params: {
     correlationId: params.correlationId,
     organizationId: params.organizationId,
     payload: { adapterKey: adapter.adapter_key, ping: true },
+    signingSecret: resolveAdapterSigningSecret(adapter as Record<string, unknown>),
   });
 
   const { data: updated } = await supabase
@@ -137,13 +161,17 @@ export async function testIntegrationAdapter(params: {
 export async function dispatchOutboxForOrganization(params: {
   organizationId: number;
   simulateFailure?: boolean;
+  leaseSeconds?: number;
 }) {
   const supabase = getSupabaseAdmin();
-  const { data: pending, error } = await supabase
+  const leaseMs = (params.leaseSeconds ?? 30) * 1000;
+  const { data: candidates, error } = await supabase
     .from('outbox_events')
     .select('*')
     .eq('organization_id', params.organizationId)
-    .eq('status', 'pending');
+    .in('status', ['pending', 'failed', 'processing'])
+    .order('id', { ascending: true })
+    .limit(50);
 
   if (error) throw new Error('Failed to query pending outbox events.');
 
@@ -161,23 +189,99 @@ export async function dispatchOutboxForOrganization(params: {
     );
   });
 
-  const events = pending ?? [];
+  const nowMs = Date.now();
+  const events = (candidates ?? []).filter((evt) => {
+    if (evt.status === 'processing') {
+      // Only reclaim 'processing' rows whose worker lease has expired
+      if (!evt.next_attempt_at) return false;
+      const leaseExpMs = Date.parse(String(evt.next_attempt_at));
+      return !Number.isNaN(leaseExpMs) && leaseExpMs <= nowMs;
+    }
+    if (!evt.next_attempt_at) return true;
+    const nextMs = Date.parse(String(evt.next_attempt_at));
+    return Number.isNaN(nextMs) || nextMs <= nowMs;
+  });
+
   let completed = 0;
   let failed = 0;
+  let skippedDuplicate = 0;
 
   for (const evt of events) {
-    const nextAttempts = Number(evt.attempts) + 1;
+    const leaseExpiresIso = new Date(Date.now() + leaseMs).toISOString();
+    const claimPayload: Record<string, unknown> = { status: 'processing' };
+    if ('next_attempt_at' in evt) {
+      claimPayload.next_attempt_at = leaseExpiresIso;
+    }
+
+    let claimQuery = supabase
+      .from('outbox_events')
+      .update(claimPayload)
+      .eq('id', evt.id)
+      .eq('organization_id', params.organizationId)
+      .eq('status', String(evt.status));
+    if (evt.status === 'processing' && evt.next_attempt_at) {
+      claimQuery = claimQuery.eq('next_attempt_at', String(evt.next_attempt_at));
+    }
+    const { data: claimed } = await claimQuery.select().maybeSingle();
+    if (!claimed) continue;
+
+    const nextAttempts = Number(claimed.attempts) + 1;
+    const maxAttempts = Number(claimed.max_attempts ?? 5);
+
     if (params.simulateFailure) {
+      const deadLetter = nextAttempts >= maxAttempts;
+      const updatePayload: Record<string, unknown> = {
+        status: deadLetter ? 'dead_letter' : 'failed',
+        attempts: nextAttempts,
+        last_error: 'Simulated downstream integration timeout (bounded backoff ready).',
+      };
+      if ('next_attempt_at' in claimed) {
+        updatePayload.next_attempt_at = new Date(
+          Date.now() + computeBackoffMs(nextAttempts),
+        ).toISOString();
+      }
+      const { error: failErr } = await supabase
+        .from('outbox_events')
+        .update(updatePayload)
+        .eq('id', claimed.id)
+        .eq('organization_id', params.organizationId);
+      if (failErr && deadLetter) {
+        await supabase
+          .from('outbox_events')
+          .update({
+            status: 'failed',
+            attempts: nextAttempts,
+            last_error: 'Simulated downstream integration timeout (bounded backoff ready).',
+          })
+          .eq('id', claimed.id)
+          .eq('organization_id', params.organizationId);
+      }
+      failed += 1;
+      continue;
+    }
+
+    // Check idempotent consumer ledger BEFORE firing external webhooks
+    const { data: alreadyProcessed } = await supabase
+      .from('processed_events')
+      .select('id')
+      .eq('consumer_name', 'outbox.dispatcher')
+      .eq('event_id', String(claimed.event_id))
+      .maybeSingle()
+      .then((r) => r, () => ({ data: null }));
+
+    if (alreadyProcessed) {
       await supabase
         .from('outbox_events')
         .update({
-          status: 'failed',
-          attempts: nextAttempts,
-          last_error: 'Simulated downstream integration timeout (bounded backoff ready).',
+          status: 'completed',
+          last_error: null,
+          next_attempt_at: new Date().toISOString(),
+          processed_at: new Date().toISOString(),
         })
-        .eq('id', evt.id)
+        .eq('id', claimed.id)
         .eq('organization_id', params.organizationId);
-      failed += 1;
+      skippedDuplicate += 1;
+      completed += 1;
       continue;
     }
 
@@ -187,20 +291,23 @@ export async function dispatchOutboxForOrganization(params: {
     for (const adapter of externalAdapters) {
       const outcome = await deliverWebhookEvent({
         endpoint: String(adapter.endpoint),
-        eventId: String(evt.event_id),
-        eventType: String(evt.event_type),
-        correlationId: String(evt.correlation_id),
+        eventId: String(claimed.event_id),
+        eventType: String(claimed.event_type),
+        correlationId: String(claimed.correlation_id),
         organizationId: params.organizationId,
-        payload: (evt.payload_json ?? {}) as Record<string, unknown>,
+        payload: (claimed.payload_json ?? {}) as Record<string, unknown>,
+        signingSecret: resolveAdapterSigningSecret(adapter as Record<string, unknown>),
       });
 
+      const nextAdapterAttempts = Number(adapter.attempts ?? 0) + 1;
+      adapter.attempts = nextAdapterAttempts;
       await supabase
         .from('integration_records')
         .update({
           status: outcome.ok ? 'succeeded' : 'failed',
-          attempts: Number(adapter.attempts ?? 0) + 1,
-          last_outcome: `${evt.event_type}: ${outcome.detail}`,
-          correlation_id: String(evt.correlation_id),
+          attempts: nextAdapterAttempts,
+          last_outcome: `${claimed.event_type}: ${outcome.detail}`,
+          correlation_id: String(claimed.correlation_id),
         })
         .eq('id', adapter.id)
         .eq('organization_id', params.organizationId);
@@ -212,18 +319,48 @@ export async function dispatchOutboxForOrganization(params: {
     }
 
     if (deliveryFailures > 0) {
-      await supabase
+      const deadLetter = nextAttempts >= maxAttempts;
+      const failUpdate: Record<string, unknown> = {
+        status: deadLetter ? 'dead_letter' : 'failed',
+        attempts: nextAttempts,
+        last_error: failureNotes.join('; ').slice(0, 240),
+      };
+      if ('next_attempt_at' in claimed) {
+        failUpdate.next_attempt_at = new Date(
+          Date.now() + computeBackoffMs(nextAttempts),
+        ).toISOString();
+      }
+      const { error: updErr } = await supabase
         .from('outbox_events')
-        .update({
-          status: 'failed',
-          attempts: nextAttempts,
-          last_error: failureNotes.join('; ').slice(0, 240),
-        })
-        .eq('id', evt.id)
+        .update(failUpdate)
+        .eq('id', claimed.id)
         .eq('organization_id', params.organizationId);
+      if (updErr && deadLetter) {
+        await supabase
+          .from('outbox_events')
+          .update({
+            status: 'failed',
+            attempts: nextAttempts,
+            last_error: failureNotes.join('; ').slice(0, 240),
+          })
+          .eq('id', claimed.id)
+          .eq('organization_id', params.organizationId);
+      }
       failed += 1;
       continue;
     }
+
+    await supabase
+      .from('processed_events')
+      .upsert(
+        {
+          organization_id: params.organizationId,
+          consumer_name: 'outbox.dispatcher',
+          event_id: String(claimed.event_id),
+        },
+        { onConflict: 'consumer_name,event_id' },
+      )
+      .then(() => undefined, () => undefined);
 
     await supabase
       .from('outbox_events')
@@ -231,40 +368,168 @@ export async function dispatchOutboxForOrganization(params: {
         status: 'completed',
         attempts: nextAttempts,
         last_error: null,
+        next_attempt_at: new Date().toISOString(),
         processed_at: new Date().toISOString(),
       })
-      .eq('id', evt.id)
+      .eq('id', claimed.id)
       .eq('organization_id', params.organizationId);
 
     await supabase.from('integration_records').insert({
       organization_id: params.organizationId,
       adapter_key: 'outbox.dispatcher',
-      endpoint: `event://${evt.event_type}`,
+      endpoint: `event://${claimed.event_type}`,
       status: 'succeeded',
       attempts: nextAttempts,
       last_outcome:
         externalAdapters.length > 0
-          ? `Delivered ${evt.event_id} to ${externalAdapters.length} webhook(s).`
-          : `Dispatched ${evt.event_id} cleanly.`,
-      correlation_id: String(evt.correlation_id),
+          ? `Delivered ${claimed.event_id} to ${externalAdapters.length} webhook(s).`
+          : `Dispatched ${claimed.event_id} cleanly.`,
+      correlation_id: String(claimed.correlation_id),
     });
 
-    if (evt.event_type === 'record.created' || evt.event_type === 'member.invited') {
+    if (claimed.event_type === 'record.created' || claimed.event_type === 'member.invited') {
       await supabase.from('notification_records').insert({
         organization_id: params.organizationId,
         channel: 'in-app',
         recipient: 'workspace-admins',
-        subject: `Event processed: ${evt.event_type}`,
-        body: `Outbox event ${evt.event_id} processed idempotently (attempt ${nextAttempts}).`,
+        subject: `Event processed: ${claimed.event_type}`,
+        body: `Outbox event ${claimed.event_id} processed idempotently (attempt ${nextAttempts}).`,
         status: 'delivered',
-        correlation_id: String(evt.correlation_id),
+        correlation_id: String(claimed.correlation_id),
       });
     }
 
     completed += 1;
   }
 
-  return { scanned: events.length, completed, failed };
+  return { scanned: events.length, completed, failed, skippedDuplicate };
+}
+
+export async function processBackgroundJobsForOrganization(params: {
+  organizationId: number;
+  workerId?: string;
+  leaseSeconds?: number;
+}) {
+  const supabase = getSupabaseAdmin();
+  const workerId = params.workerId ?? 'worker-local-1';
+  const leaseMs = (params.leaseSeconds ?? 30) * 1000;
+  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+
+  const { data: candidateJobs, error } = await supabase
+    .from('background_jobs')
+    .select('*')
+    .eq('organization_id', params.organizationId)
+    .in('status', ['queued', 'failed', 'running'])
+    .order('created_at', { ascending: true })
+    .limit(20);
+
+  if (error) {
+    return { scanned: 0, completed: 0, failed: 0, reclaimed: 0 };
+  }
+
+  const dueJobs = (candidateJobs ?? []).filter((job) => {
+    if (job.status === 'running') {
+      if (!job.lease_expires_at) return false;
+      const leaseExpMs = Date.parse(String(job.lease_expires_at));
+      return !Number.isNaN(leaseExpMs) && leaseExpMs <= nowMs;
+    }
+    if (!job.scheduled_at) return true;
+    const schedMs = Date.parse(String(job.scheduled_at));
+    return Number.isNaN(schedMs) || schedMs <= nowMs;
+  });
+
+  let completed = 0;
+  let failed = 0;
+  let reclaimed = 0;
+
+  for (const job of dueJobs) {
+    const nextAttempts = Number(job.attempts ?? 0) + 1;
+    const maxAttempts = Number(job.max_attempts ?? 5);
+    const leaseExpiresAt = new Date(Date.now() + leaseMs).toISOString();
+    const isReclaim = job.status === 'running';
+
+    let claimQuery = supabase
+      .from('background_jobs')
+      .update({
+        status: 'running',
+        attempts: nextAttempts,
+        lease_owner: workerId,
+        lease_expires_at: leaseExpiresAt,
+        heartbeat_at: nowIso,
+      })
+      .eq('id', job.id)
+      .eq('organization_id', params.organizationId);
+
+    if (isReclaim) {
+      claimQuery = claimQuery
+        .eq('status', 'running')
+        .lte('lease_expires_at', nowIso);
+    } else {
+      claimQuery = claimQuery.in('status', ['queued', 'failed']);
+    }
+
+    const { data: claimed } = await claimQuery.select().maybeSingle();
+    if (!claimed) continue;
+    if (isReclaim) reclaimed += 1;
+
+    try {
+      const jobType = String(claimed.job_type);
+      const payload = (claimed.payload_json ?? {}) as Record<string, unknown>;
+
+      if (payload.simulateFailure === true) {
+        throw new Error('Job execution simulated failure.');
+      }
+
+      if (jobType === 'outbox.dispatch') {
+        await dispatchOutboxForOrganization({
+          organizationId: params.organizationId,
+          leaseSeconds: params.leaseSeconds,
+        });
+      } else if (jobType === 'audit.digest') {
+        await supabase.from('notification_records').insert({
+          organization_id: params.organizationId,
+          channel: 'in-app',
+          recipient: String(payload.recipient ?? 'workspace-admins'),
+          subject: 'Scheduled audit digest ready',
+          body: `Background digest job ${claimed.id} completed cleanly.`,
+          status: 'delivered',
+          correlation_id: String(claimed.correlation_id),
+        });
+      }
+
+      await supabase
+        .from('background_jobs')
+        .update({
+          status: 'completed',
+          completed_at: new Date().toISOString(),
+          heartbeat_at: new Date().toISOString(),
+          lease_expires_at: null,
+          last_error: null,
+        })
+        .eq('id', claimed.id)
+        .eq('organization_id', params.organizationId);
+
+      completed += 1;
+    } catch (err) {
+      const deadLetter = nextAttempts >= maxAttempts;
+      const errMsg = err instanceof Error ? err.message : 'Background job failed.';
+      await supabase
+        .from('background_jobs')
+        .update({
+          status: deadLetter ? 'dead_letter' : 'failed',
+          last_error: errMsg.slice(0, 240),
+          scheduled_at: new Date(Date.now() + computeBackoffMs(nextAttempts)).toISOString(),
+          lease_expires_at: null,
+          heartbeat_at: new Date().toISOString(),
+        })
+        .eq('id', claimed.id)
+        .eq('organization_id', params.organizationId);
+      failed += 1;
+    }
+  }
+
+  return { scanned: dueJobs.length, completed, failed, reclaimed };
 }
 
 let workerRunning = false;
@@ -277,12 +542,24 @@ export async function sweepPendingOutbox(): Promise<void> {
     const { data: rows } = await supabase
       .from('outbox_events')
       .select('organization_id')
-      .eq('status', 'pending')
+      .in('status', ['pending', 'failed', 'processing'])
       .limit(25);
 
-    const orgIds = [...new Set((rows ?? []).map((r) => Number(r.organization_id)))];
+    const outboxOrgIds = (rows ?? []).map((r) => Number(r.organization_id));
+
+    const { data: jobRows } = await supabase
+      .from('background_jobs')
+      .select('organization_id')
+      .in('status', ['queued', 'failed', 'running'])
+      .limit(25)
+      .then((res) => res, () => ({ data: [] as { organization_id: number }[] }));
+
+    const jobOrgIds = (jobRows ?? []).map((r) => Number(r.organization_id));
+    const orgIds = [...new Set([...outboxOrgIds, ...jobOrgIds])];
+
     for (const orgId of orgIds) {
       await dispatchOutboxForOrganization({ organizationId: orgId });
+      await processBackgroundJobsForOrganization({ organizationId: orgId });
     }
   } catch {
     // Worker sweep stays non-fatal if upstream DB is briefly unavailable

@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  decryptCredential,
+  encryptCredential,
   isPrivateIpAddress,
   parseOrganizationHeader,
+  resolveWebhookSigningSecret,
   scrubMetadata,
   signWebhookPayload,
   validateWebhookEndpoint,
+  verifyWebhookSignature,
 } from '../src/core/security.ts';
 import {
   DEFAULT_TENANT_QUOTAS,
@@ -25,11 +29,19 @@ test('validateWebhookEndpoint rejects loopback, private IPv4, and non-HTTP proto
   assert.equal(validateWebhookEndpoint('https://hooks.example.com/forgecore'), null);
 });
 
-test('isPrivateIpAddress detects IPv4 and IPv6 local ranges accurately', () => {
+test('isPrivateIpAddress detects IPv4, IPv6, and IPv4-mapped IPv6 local ranges accurately', () => {
   assert.equal(isPrivateIpAddress('127.0.0.1'), true);
   assert.equal(isPrivateIpAddress('::1'), true);
   assert.equal(isPrivateIpAddress('fe80::1'), true);
+  assert.equal(isPrivateIpAddress('fe95::1'), true);
+  assert.equal(isPrivateIpAddress('::ffff:127.0.0.1'), true);
+  assert.equal(isPrivateIpAddress('::ffff:7f00:1'), true);
+  assert.equal(isPrivateIpAddress('::ffff:a9fe:a9fe'), true);
+  assert.equal(isPrivateIpAddress('::ffff:ac10:1'), true);
   assert.equal(isPrivateIpAddress('8.8.8.8'), false);
+  assert.equal(isPrivateIpAddress('::ffff:0808:0808'), false);
+  assert.ok(validateWebhookEndpoint('http://[::ffff:169.254.169.254]/latest/meta-data'));
+  assert.ok(validateWebhookEndpoint('http://[::ffff:127.0.0.1]/hook'));
 });
 
 test('scrubMetadata redacts nested credential and token keys', () => {
@@ -141,4 +153,47 @@ test('mergeVariationCatalog merges built-in stage overrides and UI-created custo
   assert.equal(custom.recordNoun, 'Asset');
   assert.deepEqual(custom.statuses, ['in_stock', 'assigned', 'retired']);
   assert.equal(custom.fields.length, 2);
+});
+
+test('encryptCredential / decryptCredential performs authenticated AES-256-GCM round-trip and detects tampering', () => {
+  const key = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+  const payload = JSON.stringify({ webhookSecret: 'whsec_test_secret_123' });
+  const encrypted = encryptCredential(payload, key);
+  assert.ok(encrypted.startsWith('v1:'));
+  assert.equal(decryptCredential(encrypted, key), payload);
+
+  const tampered = `${encrypted.slice(0, -2)}aa`;
+  assert.throws(() => decryptCredential(tampered, key));
+});
+
+test('resolveWebhookSigningSecret prefers FORGECORE_WEBHOOK_SECRET, fails closed in production without secret, and verifies HMAC timing-safely', () => {
+  const prevNew = process.env.FORGECORE_WEBHOOK_SECRET;
+  const prevOld = process.env.WEBHOOK_SIGNING_SECRET;
+  const prevEnc = process.env.FORGECORE_ENCRYPTION_KEY;
+  const prevEnv = process.env.NODE_ENV;
+  try {
+    process.env.WEBHOOK_SIGNING_SECRET = 'legacy-secret';
+    process.env.FORGECORE_WEBHOOK_SECRET = 'preferred-forgecore-secret';
+    assert.equal(resolveWebhookSigningSecret(), 'preferred-forgecore-secret');
+
+    const body = '{"event":"record.created"}';
+    const sig = signWebhookPayload(body);
+    assert.equal(verifyWebhookSignature(body, sig), true);
+    assert.equal(verifyWebhookSignature(body, `${sig.slice(0, -1)}0`), false);
+
+    delete process.env.FORGECORE_WEBHOOK_SECRET;
+    delete process.env.WEBHOOK_SIGNING_SECRET;
+    delete process.env.FORGECORE_ENCRYPTION_KEY;
+    process.env.NODE_ENV = 'production';
+    assert.throws(() => resolveWebhookSigningSecret(), /FORGECORE_WEBHOOK_SECRET/);
+  } finally {
+    if (prevNew === undefined) delete process.env.FORGECORE_WEBHOOK_SECRET;
+    else process.env.FORGECORE_WEBHOOK_SECRET = prevNew;
+    if (prevOld === undefined) delete process.env.WEBHOOK_SIGNING_SECRET;
+    else process.env.WEBHOOK_SIGNING_SECRET = prevOld;
+    if (prevEnc === undefined) delete process.env.FORGECORE_ENCRYPTION_KEY;
+    else process.env.FORGECORE_ENCRYPTION_KEY = prevEnc;
+    if (prevEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevEnv;
+  }
 });

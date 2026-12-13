@@ -1,9 +1,6 @@
 import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
-import { SessionRevocationStore } from '../../packages/auth/src/index.ts';
 import { getSupabaseAdmin, isSupabaseServerConfigured } from '../lib/supabase-admin.ts';
-
-export const sessionRevocationStore = new SessionRevocationStore();
 
 export interface AuthenticatedUser {
   uid: string;
@@ -33,6 +30,7 @@ export interface TenantContext {
 export interface AuthRequest extends Request {
   correlationId?: string;
   user?: AuthenticatedUser;
+  authTokenHash?: string;
   internalUserId?: number;
   apiKeyAuth?: ApiKeyAuthContext;
   tenant?: TenantContext;
@@ -113,11 +111,6 @@ export const requireAuth = async (
     return;
   }
 
-  if (sessionRevocationStore.isRevoked(token)) {
-    sendApiError(res, 401, 'SESSION_REVOKED', 'Authentication session has been revoked.', req.correlationId);
-    return;
-  }
-
   try {
     const supabase = getSupabaseAdmin();
 
@@ -164,6 +157,20 @@ export const requireAuth = async (
       return;
     }
 
+    const tokenHash = hashApiKey(token);
+    const { data: revokedRow } = await supabase
+      .from('revoked_sessions')
+      .select('id')
+      .eq('token_hash', tokenHash)
+      .gt('expires_at', new Date().toISOString())
+      .maybeSingle()
+      .then((r) => r, () => ({ data: null }));
+
+    if (revokedRow) {
+      sendApiError(res, 401, 'TOKEN_REVOKED', 'Session token has been revoked.', req.correlationId);
+      return;
+    }
+
     const { data, error } = await supabase.auth.getUser(token);
     if (error || !data?.user) {
       sendApiError(res, 401, 'INVALID_TOKEN', 'Invalid or expired Supabase session.', req.correlationId);
@@ -178,6 +185,7 @@ export const requireAuth = async (
           ? meta.name
           : undefined;
 
+    req.authTokenHash = tokenHash;
     req.user = {
       uid: data.user.id,
       email: data.user.email ?? `${data.user.id}@users.local`,

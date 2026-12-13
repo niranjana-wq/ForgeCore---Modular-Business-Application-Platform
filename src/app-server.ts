@@ -1,42 +1,86 @@
 import express from 'express';
 import helmet from 'helmet';
 import cors from 'cors';
-import { createStructuredLogger, loadConfig } from '../packages/config/src/index.ts';
-import { buildOpenApiSpec } from '../packages/contracts/src/openapi.ts';
+import { createStructuredLogger, loadRuntimeConfig } from './core/config.ts';
+import { buildOpenApiSpec } from './core/openapi.ts';
 import { attachCorrelationId, type AuthRequest } from './middleware/auth.ts';
 import { apiRouter } from './core/router.ts';
-import { getPublicSupabaseConfig, getServiceKeyRoleWarning, getSupabaseAdmin } from './lib/supabase-admin.ts';
+import {
+  getPublicSupabaseConfig,
+  getServiceKeyRoleWarning,
+  getSupabaseAdmin,
+} from './lib/supabase-admin.ts';
 
 export function createApiApp() {
-  const config = loadConfig();
+  const config = loadRuntimeConfig();
   const logger = createStructuredLogger('forgecore-api', config.LOG_LEVEL);
-  const app = express();
 
+  const app = express();
   app.set('trust proxy', 1);
+
   app.use(
     helmet({
       contentSecurityPolicy: config.isProductionLike ? undefined : false,
       crossOriginEmbedderPolicy: false,
     }),
   );
+
+  const resolveRuntimeOrigins = (): string[] => {
+    const origins = new Set<string>();
+    for (const candidate of [process.env.APP_URL, process.env.SHARED_APP_URL]) {
+      if (!candidate) continue;
+      try {
+        const parsed = new URL(candidate);
+        origins.add(parsed.origin);
+        if (parsed.hostname.startsWith('ais-dev-')) {
+          origins.add(`${parsed.protocol}//${parsed.hostname.replace(/^ais-dev-/, 'ais-pre-')}${parsed.port ? `:${parsed.port}` : ''}`);
+        }
+      } catch {
+        // Ignore malformed URL env values
+      }
+    }
+    return Array.from(origins);
+  };
+
   app.use(
+    '/api',
     cors((req, callback) => {
-      const origin = req.headers.origin;
-      const host = req.headers.host;
+      const rawOrigin = req.headers.origin;
+      const origin = typeof rawOrigin === 'string' ? rawOrigin.trim().replace(/\/+$/, '') : '';
+      const forwardedHosts = String(req.headers['x-forwarded-host'] ?? '')
+        .split(',')
+        .map((h) => h.trim())
+        .filter(Boolean);
+      const candidateHosts = [
+        typeof req.headers.host === 'string' ? req.headers.host.trim() : '',
+        ...forwardedHosts,
+        req.hostname,
+      ].filter(Boolean);
+
       const sameOrigin = Boolean(
-        origin && host && (origin === `http://${host}` || origin === `https://${host}`),
+        origin &&
+          candidateHosts.some((h) => origin === `http://${h}` || origin === `https://${h}`),
       );
-      if (!origin || sameOrigin || config.corsOrigins.length === 0 || config.corsOrigins.includes(origin)) {
+      const runtimeOrigins = resolveRuntimeOrigins();
+
+      if (
+        !origin ||
+        sameOrigin ||
+        config.corsOrigins.length === 0 ||
+        config.corsOrigins.includes('*') ||
+        config.corsOrigins.includes(origin) ||
+        runtimeOrigins.includes(origin)
+      ) {
         callback(null, { origin: true, credentials: true });
         return;
       }
       callback(new Error('Origin not allowed by CORS policy'));
     }),
   );
+
   app.use(express.json({ limit: '2mb' }));
   app.use(attachCorrelationId);
 
-  // Structured JSON request logging (never logs Authorization headers or secrets)
   app.use((req: AuthRequest, res, next) => {
     if (!req.originalUrl.startsWith('/api')) {
       next();
@@ -56,7 +100,6 @@ export function createApiApp() {
     next();
   });
 
-  // Health, readiness, startup, and OpenAPI endpoints
   app.get('/api/v1/health/live', (req: AuthRequest, res) => {
     res.json({
       status: 'alive',
@@ -88,6 +131,7 @@ export function createApiApp() {
       });
       return;
     }
+
     try {
       const { error } = await getSupabaseAdmin().from('users').select('id').limit(1);
       if (error) {
@@ -137,9 +181,10 @@ export function createApiApp() {
       return;
     }
     const message = err instanceof Error ? err.message : 'Unexpected server error.';
-    res.status(500).json({
+    const status = /cors/i.test(message) ? 403 : 500;
+    res.status(status).json({
       error: {
-        code: 'INTERNAL_ERROR',
+        code: status === 403 ? 'CORS_FORBIDDEN' : 'INTERNAL_ERROR',
         message,
         correlation_id: req.headers['x-correlation-id'] ?? 'api',
       },

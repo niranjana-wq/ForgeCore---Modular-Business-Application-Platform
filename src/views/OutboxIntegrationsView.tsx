@@ -1,5 +1,15 @@
 import React, { useState } from 'react';
-import { Bell, Play, RefreshCw, Webhook } from 'lucide-react';
+import {
+  Bell,
+  Check,
+  Copy,
+  Cpu,
+  KeyRound,
+  Play,
+  RefreshCw,
+  Trash2,
+  Webhook,
+} from 'lucide-react';
 import {
   Button,
   Input,
@@ -9,41 +19,84 @@ import {
   Surface,
 } from '../packages/forgecore-ui/index.tsx';
 import type {
+  BackgroundJobEntry,
   IntegrationEntry,
   NotificationEntry,
+  NotificationPreferenceEntry,
   OutboxEventEntry,
 } from '../packages/forgecore-api-client/index.ts';
 
 interface OutboxIntegrationsViewProps {
   events: OutboxEventEntry[];
+  jobs: BackgroundJobEntry[];
+  jobsMigrationRequired: boolean;
   notifications: NotificationEntry[];
+  notificationPreferences: NotificationPreferenceEntry[];
+  prefsMigrationRequired: boolean;
   integrations: IntegrationEntry[];
   onDispatchOutbox: (simulateFailure: boolean) => Promise<void>;
   onRetryEvent: (id: number) => Promise<void>;
+  onEnqueueJob: (payload: { jobType: string; runImmediately?: boolean }) => Promise<void>;
+  onCancelJob: (jobId: string) => Promise<void>;
+  onRetryJob: (jobId: string) => Promise<void>;
   onSendNotification: (payload: {
     channel: 'in-app' | 'email';
     recipient: string;
     subject: string;
     body: string;
   }) => Promise<void>;
-  onRegisterIntegration: (adapterKey: string, endpoint: string) => Promise<void>;
+  onSetNotificationPreference: (payload: {
+    recipient: string;
+    channel: 'in-app' | 'email' | 'sms';
+    unsubscribed: boolean;
+  }) => Promise<void>;
+  onRegisterIntegration: (
+    adapterKey: string,
+    endpoint: string,
+  ) => Promise<{ webhookSecret?: string } | null>;
+  onRotateIntegrationSecret: (
+    integrationId: number,
+  ) => Promise<{ webhookSecret: string } | null>;
+  onDeleteIntegration: (integrationId: number) => Promise<void>;
   onTestIntegration: (integrationId: number) => Promise<void>;
 }
 
 export const OutboxIntegrationsView: React.FC<OutboxIntegrationsViewProps> = ({
   events,
+  jobs,
+  jobsMigrationRequired,
   notifications,
+  notificationPreferences,
+  prefsMigrationRequired,
   integrations,
   onDispatchOutbox,
   onRetryEvent,
+  onEnqueueJob,
+  onCancelJob,
+  onRetryJob,
   onSendNotification,
+  onSetNotificationPreference,
   onRegisterIntegration,
+  onRotateIntegrationSecret,
+  onDeleteIntegration,
   onTestIntegration,
 }) => {
   const [testingId, setTestingId] = useState<number | null>(null);
+  const [rotatingId, setRotatingId] = useState<number | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+  const [revealedSecret, setRevealedSecret] = useState<string | null>(null);
+  const [copiedSecret, setCopiedSecret] = useState(false);
+
   const [channel, setChannel] = useState<'in-app' | 'email'>('in-app');
   const [recipient, setRecipient] = useState('');
   const [subject, setSubject] = useState('');
+  const [prefRecipient, setPrefRecipient] = useState('');
+  const [prefChannel, setPrefChannel] = useState<'in-app' | 'email' | 'sms'>('email');
+  const [prefUnsubscribed, setPrefUnsubscribed] = useState(true);
+
+  const [jobType, setJobType] = useState('outbox.dispatch');
+  const [queueingJob, setQueueingJob] = useState(false);
+
   const [adapterKey, setAdapterKey] = useState('crm.sync');
   const [endpoint, setEndpoint] = useState('');
   const [dispatching, setDispatching] = useState(false);
@@ -70,18 +123,40 @@ export const OutboxIntegrationsView: React.FC<OutboxIntegrationsViewProps> = ({
     setSubject('');
   };
 
+  const handlePrefSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!prefRecipient.trim()) return;
+    await onSetNotificationPreference({
+      recipient: prefRecipient.trim(),
+      channel: prefChannel,
+      unsubscribed: prefUnsubscribed,
+    });
+    setPrefRecipient('');
+  };
+
   const handleIntegrationSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!adapterKey.trim() || !endpoint.trim()) return;
-    await onRegisterIntegration(adapterKey.trim(), endpoint.trim());
+    setRevealedSecret(null);
+    setCopiedSecret(false);
+    const res = await onRegisterIntegration(adapterKey.trim(), endpoint.trim());
+    if (res?.webhookSecret) {
+      setRevealedSecret(res.webhookSecret);
+    }
     setEndpoint('');
+  };
+
+  const handleCopySecret = async () => {
+    if (!revealedSecret) return;
+    await navigator.clipboard.writeText(revealedSecret);
+    setCopiedSecret(true);
   };
 
   return (
     <div className="space-y-6">
       <SectionHeader
-        title="Outbox, Notifications & Adapters"
-        description="At-least-once transactional outbox dispatch with idempotency, retry visibility, notification delivery logs, and external integration adapters."
+        title="Outbox, Jobs, Notifications & Adapters"
+        description="At-least-once transactional outbox dispatch, durable background job leases, notification opt-out preferences, and encrypted webhook adapters."
         action={
           <div className="flex flex-wrap gap-2">
             <Button
@@ -141,7 +216,7 @@ export const OutboxIntegrationsView: React.FC<OutboxIntegrationsViewProps> = ({
                       tone={
                         evt.status === 'completed'
                           ? 'success'
-                          : evt.status === 'failed'
+                          : evt.status === 'failed' || evt.status === 'dead_letter'
                             ? 'error'
                             : 'warning'
                       }
@@ -149,7 +224,7 @@ export const OutboxIntegrationsView: React.FC<OutboxIntegrationsViewProps> = ({
                     />
                   </td>
                   <td className="px-5 py-3 text-right">
-                    {evt.status === 'failed' ? (
+                    {evt.status === 'failed' || evt.status === 'dead_letter' ? (
                       <Button size="sm" variant="secondary" onClick={() => onRetryEvent(evt.id)}>
                         <RefreshCw className="h-3.5 w-3.5" />
                         Retry
@@ -165,6 +240,118 @@ export const OutboxIntegrationsView: React.FC<OutboxIntegrationsViewProps> = ({
             </tbody>
           </table>
         </div>
+      </Surface>
+
+      {/* Durable Background Jobs Queue */}
+      <Surface className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Cpu className="h-4 w-4 text-[var(--fc-primary)]" />
+            <div>
+              <h2 className="font-display text-base font-semibold text-[var(--fc-text)]">
+                Background Job Queue ({jobs.length})
+              </h2>
+              <p className="text-xs text-[var(--fc-muted)]">
+                Idempotent tenant background tasks with lease tracking, backoff retries, and dead-letter recovery.
+              </p>
+            </div>
+          </div>
+
+          {!jobsMigrationRequired && (
+            <div className="flex items-center gap-2">
+              <Select
+                aria-label="Job type"
+                value={jobType}
+                onChange={(e) => setJobType(e.target.value)}
+              >
+                <option value="outbox.dispatch">outbox.dispatch</option>
+                <option value="audit.digest">audit.digest</option>
+                <option value="quota.reconcile">quota.reconcile</option>
+              </Select>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={queueingJob}
+                onClick={async () => {
+                  setQueueingJob(true);
+                  try {
+                    await onEnqueueJob({ jobType, runImmediately: true });
+                  } finally {
+                    setQueueingJob(false);
+                  }
+                }}
+              >
+                <Play className="h-3.5 w-3.5" />
+                {queueingJob ? 'Running...' : 'Run Job'}
+              </Button>
+            </div>
+          )}
+        </div>
+
+        {jobsMigrationRequired ? (
+          <div className="rounded-lg border border-[var(--fc-border)] bg-[var(--fc-surface-subtle)] p-3 text-xs text-[var(--fc-muted)]">
+            Run <span className="font-mono font-medium text-[var(--fc-text)]">supabase/migrations/003_lifecycle_jobs_and_dlq.sql</span> in Supabase SQL Editor to activate durable background jobs, notification opt-outs, and encrypted adapter secrets.
+          </div>
+        ) : jobs.length === 0 ? (
+          <p className="text-xs text-[var(--fc-muted)]">No background jobs queued yet.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-[var(--fc-border)] bg-[var(--fc-surface-subtle)] font-medium text-[var(--fc-muted)]">
+                <tr>
+                  <th className="px-4 py-2">Job Type</th>
+                  <th className="px-4 py-2">Lease / Attempts</th>
+                  <th className="px-4 py-2">Status</th>
+                  <th className="px-4 py-2 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--fc-border)]">
+                {jobs.slice(0, 10).map((job) => (
+                  <tr key={job.id}>
+                    <td className="px-4 py-2.5">
+                      <div className="font-mono font-medium text-[var(--fc-text)]">
+                        {job.jobType}
+                      </div>
+                      {job.lastError && (
+                        <div className="text-[var(--fc-error)]">{job.lastError}</div>
+                      )}
+                    </td>
+                    <td className="px-4 py-2.5 font-mono text-[var(--fc-muted)]">
+                      {job.leaseOwner ?? 'unclaimed'} · {job.attempts}/{job.maxAttempts}
+                    </td>
+                    <td className="px-4 py-2.5">
+                      <StatusLabel
+                        tone={
+                          job.status === 'completed'
+                            ? 'success'
+                            : job.status === 'failed' || job.status === 'dead_letter'
+                              ? 'error'
+                              : 'warning'
+                        }
+                        label={job.status}
+                      />
+                    </td>
+                    <td className="px-4 py-2.5 text-right">
+                      {job.status === 'queued' ? (
+                        <Button size="sm" variant="ghost" onClick={() => onCancelJob(job.id)}>
+                          Cancel
+                        </Button>
+                      ) : job.status === 'failed' ||
+                        job.status === 'dead_letter' ||
+                        job.status === 'cancelled' ? (
+                        <Button size="sm" variant="secondary" onClick={() => onRetryJob(job.id)}>
+                          Retry
+                        </Button>
+                      ) : (
+                        <span className="text-[var(--fc-muted)]">Done</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </Surface>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
@@ -211,6 +398,65 @@ export const OutboxIntegrationsView: React.FC<OutboxIntegrationsViewProps> = ({
             </div>
           </form>
 
+          {!prefsMigrationRequired && (
+            <form
+              onSubmit={handlePrefSubmit}
+              className="grid grid-cols-1 gap-2 rounded-lg border border-[var(--fc-border)] bg-[var(--fc-surface-subtle)] p-2.5 sm:grid-cols-12"
+            >
+              <div className="sm:col-span-5">
+                <Input
+                  value={prefRecipient}
+                  onChange={(e) => setPrefRecipient(e.target.value)}
+                  placeholder="Recipient opt-out email"
+                  required
+                />
+              </div>
+              <div className="sm:col-span-3">
+                <Select
+                  aria-label="Preference channel"
+                  value={prefChannel}
+                  onChange={(e) =>
+                    setPrefChannel(e.target.value as 'in-app' | 'email' | 'sms')
+                  }
+                  className="w-full"
+                >
+                  <option value="email">Email</option>
+                  <option value="in-app">In-App</option>
+                  <option value="sms">SMS</option>
+                </Select>
+              </div>
+              <div className="sm:col-span-2">
+                <Select
+                  aria-label="Preference action"
+                  value={prefUnsubscribed ? 'mute' : 'allow'}
+                  onChange={(e) => setPrefUnsubscribed(e.target.value === 'mute')}
+                  className="w-full"
+                >
+                  <option value="mute">Mute</option>
+                  <option value="allow">Allow</option>
+                </Select>
+              </div>
+              <div className="sm:col-span-2">
+                <Button type="submit" size="sm" variant="secondary" className="h-full w-full">
+                  Save
+                </Button>
+              </div>
+            </form>
+          )}
+
+          {notificationPreferences.length > 0 && (
+            <div className="flex flex-wrap gap-2 text-[11px] text-[var(--fc-muted)]">
+              {notificationPreferences.slice(0, 6).map((p) => (
+                <span
+                  key={p.id}
+                  className="rounded border border-[var(--fc-border)] px-2 py-0.5 font-mono"
+                >
+                  {p.recipient} ({p.channel}): {p.unsubscribed ? 'muted' : 'active'}
+                </span>
+              ))}
+            </div>
+          )}
+
           <div className="divide-y divide-[var(--fc-border)]">
             {notifications.slice(0, 5).map((n) => (
               <div key={n.id} className="flex items-center justify-between gap-2 py-2.5 text-xs">
@@ -220,7 +466,10 @@ export const OutboxIntegrationsView: React.FC<OutboxIntegrationsViewProps> = ({
                     {n.channel} · {n.recipient}
                   </div>
                 </div>
-                <StatusLabel tone="success" label={n.status} />
+                <StatusLabel
+                  tone={n.status === 'failed' ? 'error' : 'success'}
+                  label={n.status}
+                />
               </div>
             ))}
           </div>
@@ -258,16 +507,32 @@ export const OutboxIntegrationsView: React.FC<OutboxIntegrationsViewProps> = ({
             </div>
           </form>
 
+          {revealedSecret && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--fc-border)] bg-[var(--fc-surface-subtle)] p-2.5 text-xs">
+              <div>
+                <div className="font-medium text-[var(--fc-text)]">
+                  Webhook Signing Secret (shown once):
+                </div>
+                <div className="font-mono text-[var(--fc-primary)]">{revealedSecret}</div>
+              </div>
+              <Button size="sm" variant="secondary" onClick={handleCopySecret}>
+                {copiedSecret ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                {copiedSecret ? 'Copied' : 'Copy'}
+              </Button>
+            </div>
+          )}
+
           <div className="divide-y divide-[var(--fc-border)]">
             {integrations.slice(0, 6).map((intg) => (
               <div key={intg.id} className="flex items-center justify-between gap-3 py-2.5 text-xs">
                 <div className="min-w-0 flex-1">
                   <div className="font-mono font-medium text-[var(--fc-text)]">
                     {intg.adapterKey}
+                    {intg.hasEncryptedSecret ? ' · encrypted' : ''}
                   </div>
                   <div className="truncate text-[var(--fc-muted)]">{intg.lastOutcome}</div>
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex items-center gap-1.5 shrink-0">
                   <StatusLabel
                     tone={intg.status === 'failed' ? 'error' : 'success'}
                     label={intg.status}
@@ -287,6 +552,55 @@ export const OutboxIntegrationsView: React.FC<OutboxIntegrationsViewProps> = ({
                   >
                     {testingId === intg.id ? 'Testing...' : 'Test'}
                   </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    title="Rotate signing secret"
+                    disabled={rotatingId === intg.id}
+                    onClick={async () => {
+                      setRotatingId(intg.id);
+                      setRevealedSecret(null);
+                      setCopiedSecret(false);
+                      try {
+                        const res = await onRotateIntegrationSecret(intg.id);
+                        if (res?.webhookSecret) setRevealedSecret(res.webhookSecret);
+                      } finally {
+                        setRotatingId(null);
+                      }
+                    }}
+                  >
+                    <KeyRound className="h-3.5 w-3.5" />
+                  </Button>
+                  {confirmDeleteId === intg.id ? (
+                    <>
+                      <Button
+                        size="sm"
+                        variant="danger"
+                        onClick={async () => {
+                          await onDeleteIntegration(intg.id);
+                          setConfirmDeleteId(null);
+                        }}
+                      >
+                        Remove
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => setConfirmDeleteId(null)}
+                      >
+                        Cancel
+                      </Button>
+                    </>
+                  ) : (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      title="Delete integration"
+                      onClick={() => setConfirmDeleteId(intg.id)}
+                    >
+                      <Trash2 className="h-3.5 w-3.5 text-[var(--fc-error)]" />
+                    </Button>
+                  )}
                 </div>
               </div>
             ))}

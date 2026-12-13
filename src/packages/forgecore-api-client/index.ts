@@ -139,8 +139,32 @@ export interface IntegrationEntry {
   status: string;
   attempts: number;
   lastOutcome: string;
+  hasEncryptedSecret?: boolean;
   correlationId: string;
   createdAt: string;
+}
+
+export interface BackgroundJobEntry {
+  id: string;
+  organizationId: number;
+  jobType: string;
+  idempotencyKey: string;
+  status: string;
+  attempts: number;
+  maxAttempts: number;
+  leaseOwner: string | null;
+  lastError: string | null;
+  scheduledAt: string;
+  completedAt: string | null;
+  createdAt: string;
+}
+
+export interface NotificationPreferenceEntry {
+  id: number;
+  recipient: string;
+  channel: 'in-app' | 'email' | 'sms';
+  unsubscribed: boolean;
+  updatedAt: string;
 }
 
 export interface TenantApiKey {
@@ -242,6 +266,10 @@ export class ForgeCoreClient {
 
   getMe(): Promise<MeResponse> {
     return this.request<MeResponse>('/me', {}, false);
+  }
+
+  revokeCurrentSession() {
+    return this.request<{ revoked: boolean }>('/auth/logout', { method: 'POST' }, false);
   }
 
   updateProfile(displayName: string) {
@@ -365,6 +393,13 @@ export class ForgeCoreClient {
     });
   }
 
+  deleteModule(moduleKey: string) {
+    return this.request<{ deleted: boolean; moduleKey: string }>(
+      `/tenants/modules/${encodeURIComponent(moduleKey)}`,
+      { method: 'DELETE' },
+    );
+  }
+
   saveModuleSchema(
     moduleKey: string,
     payload: {
@@ -444,8 +479,59 @@ export class ForgeCoreClient {
     return this.request(`/tenants/outbox/${id}/retry`, { method: 'POST' });
   }
 
+  getJobs(): Promise<{ jobs: BackgroundJobEntry[]; migrationRequired: boolean }> {
+    return this.request('/tenants/jobs');
+  }
+
+  enqueueJob(payload: {
+    jobType: string;
+    idempotencyKey?: string;
+    payload?: Record<string, unknown>;
+    runImmediately?: boolean;
+  }): Promise<{ job: BackgroundJobEntry }> {
+    return this.request('/tenants/jobs', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  cancelJob(jobId: string) {
+    return this.request<{ cancelled: boolean; id: string }>(
+      `/tenants/jobs/${encodeURIComponent(jobId)}/cancel`,
+      { method: 'POST' },
+    );
+  }
+
+  retryJob(jobId: string) {
+    return this.request<{ retried: boolean; id: string }>(
+      `/tenants/jobs/${encodeURIComponent(jobId)}/retry`,
+      { method: 'POST' },
+    );
+  }
+
   getNotifications(): Promise<{ notifications: NotificationEntry[] }> {
     return this.request('/tenants/notifications');
+  }
+
+  getNotificationPreferences(): Promise<{
+    preferences: NotificationPreferenceEntry[];
+    migrationRequired: boolean;
+  }> {
+    return this.request('/tenants/notifications/preferences');
+  }
+
+  setNotificationPreference(payload: {
+    recipient: string;
+    channel: 'in-app' | 'email' | 'sms';
+    unsubscribed: boolean;
+  }) {
+    return this.request<{ preference: NotificationPreferenceEntry }>(
+      '/tenants/notifications/preferences',
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      },
+    );
   }
 
   sendNotification(payload: {
@@ -460,15 +546,39 @@ export class ForgeCoreClient {
     });
   }
 
+  retryNotification(notificationId: number) {
+    return this.request<{ notification: NotificationEntry }>(
+      `/tenants/notifications/${notificationId}/retry`,
+      { method: 'POST' },
+    );
+  }
+
   getIntegrations(): Promise<{ integrations: IntegrationEntry[] }> {
     return this.request('/tenants/integrations');
   }
 
   registerIntegration(payload: { adapterKey: string; endpoint: string }) {
-    return this.request('/tenants/integrations', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
+    return this.request<{ integration: IntegrationEntry; webhookSecret?: string }>(
+      '/tenants/integrations',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
+  }
+
+  rotateIntegrationSecret(integrationId: number) {
+    return this.request<{ integrationId: number; webhookSecret: string }>(
+      `/tenants/integrations/${integrationId}/rotate-secret`,
+      { method: 'POST' },
+    );
+  }
+
+  deleteIntegration(integrationId: number) {
+    return this.request<{ deleted: boolean; id: number }>(
+      `/tenants/integrations/${integrationId}`,
+      { method: 'DELETE' },
+    );
   }
 
   testIntegration(integrationId: number) {

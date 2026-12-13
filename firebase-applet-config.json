@@ -1,11 +1,11 @@
 {
-  "projectId": "your-firebase-project-id",
-  "appId": "your-firebase-app-id",
-  "apiKey": "REDACTED_PLACEHOLDER",
-  "authDomain": "your-project.firebaseapp.com",
-  "storageBucket": "your-project.firebasestorage.app",
-  "messagingSenderId": "000000000000",
+  "projectId": "striking-iridium-vlhpf",
+  "appId": "1:895191942258:web:34c41d0c4054e7a7252eeb",
+  "apiKey": "AIzaSyBgCIp1jGa3taGFf2rdOiYwsmt8z8-VA-o",
+  "authDomain": "striking-iridium-vlhpf.firebaseapp.com",
+  "storageBucket": "striking-iridium-vlhpf.firebasestorage.app",
+  "messagingSenderId": "895191942258",
   "measurementId": "",
-  "oAuthClientId": "",
+  "oAuthClientId": "895191942258-1os5sfhba61o3prakks0j4pcqhcu564c.apps.googleusercontent.com",
   "recaptchaSiteKey": ""
 }

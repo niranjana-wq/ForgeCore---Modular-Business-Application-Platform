@@ -5,6 +5,7 @@ interface RateLimitOptions {
   windowMs: number;
   maxRequests: number;
   keyPrefix: string;
+  maxBuckets?: number;
 }
 
 interface BucketEntry {
@@ -14,6 +15,7 @@ interface BucketEntry {
 
 export function createRateLimiter(options: RateLimitOptions) {
   const buckets = new Map<string, BucketEntry>();
+  const maxBuckets = options.maxBuckets ?? 10_000;
 
   const sweep = setInterval(() => {
     const now = Date.now();
@@ -36,6 +38,15 @@ export function createRateLimiter(options: RateLimitOptions) {
 
     let entry = buckets.get(key);
     if (!entry || entry.resetAt <= now) {
+      if (!entry && buckets.size >= maxBuckets) {
+        for (const [k, b] of buckets.entries()) {
+          if (b.resetAt <= now) buckets.delete(k);
+        }
+        if (buckets.size >= maxBuckets) {
+          const oldestKey = buckets.keys().next().value;
+          if (oldestKey !== undefined) buckets.delete(oldestKey);
+        }
+      }
       entry = { count: 0, resetAt: now + options.windowMs };
       buckets.set(key, entry);
     }

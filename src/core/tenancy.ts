@@ -207,3 +207,24 @@ export function requirePermission(permissionKey: string) {
     next();
   };
 }
+
+export function requireAnyPermission(...permissionKeys: string[]) {
+  return (req: AuthRequest, res: Response, next: NextFunction): void => {
+    if (!req.tenant) {
+      sendApiError(res, 403, 'FORBIDDEN', 'Tenant context is not resolved.', req.correlationId);
+      return;
+    }
+    const allowed = permissionKeys.some((key) => req.tenant!.permissions.includes(key));
+    if (!allowed) {
+      sendApiError(
+        res,
+        403,
+        'FORBIDDEN',
+        `Missing one of required permissions: ${permissionKeys.join(', ')}.`,
+        req.correlationId,
+      );
+      return;
+    }
+    next();
+  };
+}

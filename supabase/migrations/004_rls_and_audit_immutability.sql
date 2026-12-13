@@ -1,6 +1,6 @@
 -- 004_rls_and_audit_immutability.sql
--- Defense-in-depth Row-Level Security across all tenant-owned tables
--- using both Supabase auth.uid() and request-scoped app.organization_id.
+-- Hardened defense-in-depth Row-Level Security across all tenant-owned tables
+-- and append-only audit log immutability trigger.
 
 create or replace function public.current_app_org_id()
 returns bigint
@@ -16,71 +16,87 @@ language sql
 stable
 as $$
   select (
-    (public.current_app_org_id() is not null and public.current_app_org_id() = target_org_id)
-    or public.is_active_org_member(target_org_id)
+    public.is_active_org_member(target_org_id)
+    and (
+      public.current_app_org_id() is null
+      or public.current_app_org_id() = target_org_id
+    )
   );
 $$;
 
--- Enable RLS on all new tables
 alter table public.processed_events enable row level security;
 alter table public.background_jobs enable row level security;
 alter table public.notification_preferences enable row level security;
 alter table public.module_installations enable row level security;
 alter table public.idempotency_keys enable row level security;
+alter table public.revoked_sessions enable row level security;
 
--- Tenant-scoped policies
+drop policy if exists revoked_sessions_self_select on public.revoked_sessions;
+create policy revoked_sessions_self_select on public.revoked_sessions
+  for select to authenticated using (user_uid = auth.uid()::text);
+
 drop policy if exists tenant_records_member_all on public.tenant_records;
 create policy tenant_records_member_all on public.tenant_records
-  for all using (public.has_tenant_access(organization_id))
+  for all to authenticated
+  using (public.has_tenant_access(organization_id))
   with check (public.has_tenant_access(organization_id));
 
 drop policy if exists org_memberships_tenant_select on public.organization_memberships;
 create policy org_memberships_tenant_select on public.organization_memberships
-  for select using (public.has_tenant_access(organization_id));
+  for select to authenticated using (public.has_tenant_access(organization_id));
 
 drop policy if exists tenant_modules_tenant_all on public.tenant_modules;
 create policy tenant_modules_tenant_all on public.tenant_modules
-  for all using (public.has_tenant_access(organization_id))
+  for all to authenticated
+  using (public.has_tenant_access(organization_id))
   with check (public.has_tenant_access(organization_id));
 
 drop policy if exists outbox_events_tenant_all on public.outbox_events;
 create policy outbox_events_tenant_all on public.outbox_events
-  for all using (public.has_tenant_access(organization_id))
+  for all to authenticated
+  using (public.has_tenant_access(organization_id))
   with check (public.has_tenant_access(organization_id));
 
 drop policy if exists notification_records_tenant_all on public.notification_records;
 create policy notification_records_tenant_all on public.notification_records
-  for all using (public.has_tenant_access(organization_id))
+  for all to authenticated
+  using (public.has_tenant_access(organization_id))
   with check (public.has_tenant_access(organization_id));
 
 drop policy if exists integration_records_tenant_all on public.integration_records;
 create policy integration_records_tenant_all on public.integration_records
-  for all using (public.has_tenant_access(organization_id))
+  for all to authenticated
+  using (public.has_tenant_access(organization_id))
   with check (public.has_tenant_access(organization_id));
 
 drop policy if exists background_jobs_tenant_all on public.background_jobs;
 create policy background_jobs_tenant_all on public.background_jobs
-  for all using (public.has_tenant_access(organization_id))
+  for all to authenticated
+  using (public.has_tenant_access(organization_id))
   with check (public.has_tenant_access(organization_id));
 
 drop policy if exists processed_events_tenant_all on public.processed_events;
 create policy processed_events_tenant_all on public.processed_events
-  for all using (public.has_tenant_access(organization_id))
+  for all to authenticated
+  using (public.has_tenant_access(organization_id))
   with check (public.has_tenant_access(organization_id));
 
 drop policy if exists module_installations_tenant_all on public.module_installations;
 create policy module_installations_tenant_all on public.module_installations
-  for all using (public.has_tenant_access(organization_id))
+  for all to authenticated
+  using (public.has_tenant_access(organization_id))
   with check (public.has_tenant_access(organization_id));
 
 drop policy if exists notification_preferences_tenant_all on public.notification_preferences;
 create policy notification_preferences_tenant_all on public.notification_preferences
-  for all using (public.has_tenant_access(organization_id))
+  for all to authenticated
+  using (public.has_tenant_access(organization_id))
   with check (public.has_tenant_access(organization_id));
 
 drop policy if exists idempotency_keys_tenant_all on public.idempotency_keys;
 create policy idempotency_keys_tenant_all on public.idempotency_keys
-  for all using (public.has_tenant_access(organization_id))
+  for all to authenticated
+  using (public.has_tenant_access(organization_id))
   with check (public.has_tenant_access(organization_id));
 
 -- Append-only audit log immutability trigger

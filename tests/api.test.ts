@@ -137,7 +137,7 @@ test('Rate limiter middleware enforces 429 JSON responses and API key hashing is
   app.use(attachCorrelationId);
   app.get(
     '/limited',
-    createRateLimiter({ windowMs: 60_000, maxRequests: 2, keyPrefix: 'test-limit' }),
+    createRateLimiter({ windowMs: 60_000, maxRequests: 2, keyPrefix: 'test-limit', maxBuckets: 3 }),
     (_req, res) => res.json({ ok: true }),
   );
 
@@ -152,7 +152,74 @@ test('Rate limiter middleware enforces 429 JSON responses and API key hashing is
     assert.ok(r3.headers.get('retry-after'));
     const body3 = (await r3.json()) as { error: { code: string } };
     assert.equal(body3.error.code, 'RATE_LIMITED');
+
+    // Evicts oldest bucket when unique client IPs exceed maxBuckets (3)
+    for (const ip of ['10.0.0.1', '10.0.0.2', '10.0.0.3']) {
+      await fetch(`${srv.baseUrl}/limited`, { headers: { 'X-Forwarded-For': ip } });
+    }
+    const rEvicted = await fetch(`${srv.baseUrl}/limited`);
+    assert.equal(rEvicted.status, 200);
   } finally {
     await srv.close();
+  }
+});
+
+test('Health probes (/live, /startup), OpenAPI 3.1 spec, and strict CORS policy work cleanly', async () => {
+  const prevOrigins = process.env.CORS_ALLOWED_ORIGINS;
+  const prevAppUrl = process.env.APP_URL;
+  process.env.CORS_ALLOWED_ORIGINS = 'https://app.forgecore.example/';
+  process.env.APP_URL = 'https://ais-dev-test.asia-east1.run.app';
+  const api = await startServer(createApiApp());
+  try {
+    const liveRes = await fetch(`${api.baseUrl}/api/v1/health/live`);
+    assert.equal(liveRes.status, 200);
+    const liveJson = (await liveRes.json()) as { status: string };
+    assert.equal(liveJson.status, 'alive');
+
+    const startupRes = await fetch(`${api.baseUrl}/api/v1/health/startup`);
+    assert.equal(startupRes.status, 200);
+    const startupJson = (await startupRes.json()) as { status: string };
+    assert.equal(startupJson.status, 'started');
+
+    const openapiRes = await fetch(`${api.baseUrl}/api/v1/openapi.json`);
+    assert.equal(openapiRes.status, 200);
+    const spec = (await openapiRes.json()) as {
+      openapi: string;
+      paths: Record<string, unknown>;
+    };
+    assert.equal(spec.openapi, '3.1.0');
+    assert.ok(spec.paths['/tenants/jobs']);
+    assert.ok(spec.paths['/tenants/integrations/{integrationId}/rotate-secret']);
+
+    const allowedWithNormalizedSlash = await fetch(`${api.baseUrl}/api/v1/health/live`, {
+      headers: { Origin: 'https://app.forgecore.example' },
+    });
+    assert.equal(allowedWithNormalizedSlash.status, 200);
+
+    const forwardedSameOrigin = await fetch(`${api.baseUrl}/api/v1/health/live`, {
+      headers: {
+        Origin: 'https://proxy.forgecore.example',
+        'X-Forwarded-Host': 'proxy.forgecore.example',
+      },
+    });
+    assert.equal(forwardedSameOrigin.status, 200);
+
+    const appUrlOrigin = await fetch(`${api.baseUrl}/api/v1/health/live`, {
+      headers: { Origin: 'https://ais-pre-test.asia-east1.run.app' },
+    });
+    assert.equal(appUrlOrigin.status, 200);
+
+    const disallowedCors = await fetch(`${api.baseUrl}/api/v1/health/live`, {
+      headers: { Origin: 'https://evil.example.com' },
+    });
+    assert.equal(disallowedCors.status, 403);
+    const corsJson = (await disallowedCors.json()) as { error: { code: string } };
+    assert.equal(corsJson.error.code, 'CORS_FORBIDDEN');
+  } finally {
+    await api.close();
+    if (prevOrigins === undefined) delete process.env.CORS_ALLOWED_ORIGINS;
+    else process.env.CORS_ALLOWED_ORIGINS = prevOrigins;
+    if (prevAppUrl === undefined) delete process.env.APP_URL;
+    else process.env.APP_URL = prevAppUrl;
   }
 });

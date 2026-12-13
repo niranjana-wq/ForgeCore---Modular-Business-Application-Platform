@@ -1,0 +1,136 @@
+export function buildOpenApiSpec(basePath = '/api/v1') {
+  return {
+    openapi: '3.1.0',
+    info: {
+      title: 'ForgeCore Platform API',
+      version: '1.0.0',
+      description:
+        'Multi-tenant SaaS core API for authentication, organizations, RBAC, variation modules, records, outbox events, background jobs, notifications, integrations, and scoped tenant API keys.',
+    },
+    servers: [{ url: basePath }],
+    components: {
+      securitySchemes: {
+        bearerAuth: {
+          type: 'http',
+          scheme: 'bearer',
+          description: 'Supabase JWT session token or scoped tenant API key (fc_live_...)',
+        },
+      },
+      parameters: {
+        OrganizationHeader: {
+          name: 'X-Organization-Id',
+          in: 'header',
+          required: true,
+          schema: { type: 'integer', minimum: 1 },
+          description: 'Active organization tenant ID',
+        },
+        IdempotencyKeyHeader: {
+          name: 'Idempotency-Key',
+          in: 'header',
+          required: false,
+          schema: { type: 'string', minLength: 8, maxLength: 128 },
+          description: 'Optional client idempotency key for safe retries on mutations',
+        },
+      },
+    },
+    security: [{ bearerAuth: [] }],
+    paths: {
+      '/health': { get: { summary: 'Database and configuration health summary', security: [] } },
+      '/health/live': { get: { summary: 'Liveness probe', security: [] } },
+      '/health/ready': { get: { summary: 'Readiness probe checking Supabase/DB connectivity', security: [] } },
+      '/health/startup': { get: { summary: 'Startup probe', security: [] } },
+      '/openapi.json': { get: { summary: 'OpenAPI 3.1 specification', security: [] } },
+      '/auth/config': { get: { summary: 'Public Supabase client config', security: [] } },
+      '/auth/register': { post: { summary: 'Register user account', security: [] } },
+      '/auth/logout': { post: { summary: 'Revoke current bearer session token' } },
+      '/me': {
+        get: { summary: 'Get authenticated user profile and memberships' },
+        patch: { summary: 'Update display name' },
+      },
+      '/organizations': { post: { summary: 'Create organization with default roles and modules' } },
+      '/tenants/organization': { patch: { summary: 'Update organization settings and usage quotas' } },
+      '/tenants/memberships': {
+        get: { summary: 'List organization members and roles' },
+        post: { summary: 'Invite or add a member (quota-enforced)' },
+      },
+      '/tenants/memberships/{membershipId}': {
+        patch: { summary: 'Update membership status (active, invited, suspended, revoked)' },
+        delete: { summary: 'Remove organization membership' },
+      },
+      '/tenants/memberships/{membershipId}/roles': {
+        put: { summary: 'Assign roles to organization membership (escalation-guarded)' },
+      },
+      '/tenants/roles': {
+        get: { summary: 'List organization roles and permissions' },
+        post: { summary: 'Create custom role' },
+      },
+      '/tenants/roles/{roleId}': {
+        put: { summary: 'Update role permissions' },
+        delete: { summary: 'Delete custom role' },
+      },
+      '/tenants/modules': {
+        get: { summary: 'List enabled/installed variation modules' },
+        post: { summary: 'Create UI-defined custom variation module' },
+      },
+      '/tenants/modules/{moduleKey}': {
+        put: { summary: 'Toggle module enabled state' },
+        delete: { summary: 'Uninstall or delete custom variation module' },
+      },
+      '/tenants/modules/{moduleKey}/schema': {
+        put: { summary: 'Save custom fields, workflow stages, and pipeline board config' },
+      },
+      '/tenants/records': {
+        get: { summary: 'List/search/paginate tenant variation records' },
+        post: { summary: 'Create variation record (supports Idempotency-Key & assignment notifications)' },
+      },
+      '/tenants/records/{recordId}': {
+        patch: { summary: 'Update variation record and trigger assignment/workflow notifications' },
+        delete: { summary: 'Delete variation record' },
+      },
+      '/tenants/outbox': { get: { summary: 'List transactional outbox events' } },
+      '/tenants/outbox/dispatch': { post: { summary: 'Dispatch pending outbox events' } },
+      '/tenants/outbox/{eventId}/retry': { post: { summary: 'Retry failed or dead-letter outbox event' } },
+      '/tenants/jobs': {
+        get: { summary: 'List durable background jobs for active organization' },
+        post: { summary: 'Enqueue idempotent background job' },
+      },
+      '/tenants/jobs/{jobId}/cancel': { post: { summary: 'Cancel queued background job' } },
+      '/tenants/jobs/{jobId}/retry': { post: { summary: 'Re-queue failed or dead-letter background job' } },
+      '/tenants/notifications': {
+        get: { summary: 'List notification delivery records' },
+        post: { summary: 'Send in-app or email notification' },
+      },
+      '/tenants/notifications/{notificationId}/retry': {
+        post: { summary: 'Retry a queued or failed notification delivery' },
+      },
+      '/tenants/notifications/preferences': {
+        get: { summary: 'List recipient channel unsubscribe preferences' },
+        put: { summary: 'Update recipient channel opt-in/unsubscribe preference' },
+      },
+      '/tenants/integrations': {
+        get: { summary: 'List configured outbound integration adapters' },
+        post: { summary: 'Register SSRF-validated integration adapter with encrypted credential' },
+      },
+      '/tenants/integrations/{integrationId}': {
+        delete: { summary: 'Remove integration adapter' },
+      },
+      '/tenants/integrations/{integrationId}/rotate-secret': {
+        post: { summary: 'Rotate encrypted webhook signing secret for an integration' },
+      },
+      '/tenants/integrations/{integrationId}/test': {
+        post: { summary: 'Ping integration adapter with HMAC-SHA256 signed payload' },
+      },
+      '/tenants/api-keys': {
+        get: { summary: 'List scoped tenant API keys' },
+        post: { summary: 'Issue scoped tenant API key (quota-enforced)' },
+      },
+      '/tenants/api-keys/{keyId}': {
+        delete: { summary: 'Revoke scoped tenant API key' },
+      },
+      '/tenants/audit': { get: { summary: 'Query immutable tenant audit log' } },
+      '/tenants/export': { get: { summary: 'Export tenant snapshot (JSON or CSV)' } },
+      '/tenants/import': { post: { summary: 'Restore tenant snapshot (quota-enforced)' } },
+      '/tenants/security-check': { post: { summary: 'Run live tenant isolation & RBAC verification' } },
+    },
+  };
+}
