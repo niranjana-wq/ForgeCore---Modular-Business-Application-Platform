@@ -25,3 +25,10 @@ playwright-report/
 .DS_Store
 Thumbs.db
 *.log
+
+# AI Studio Runtime & Platform Artifacts (keep out of GitHub)
+bun.lock
+firebase-applet-config.json
+metadata.json
+public/assets/aistudio/
+
