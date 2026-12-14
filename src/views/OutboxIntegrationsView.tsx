@@ -20,6 +20,7 @@ import {
 } from '../packages/forgecore-ui/index.tsx';
 import type {
   BackgroundJobEntry,
+  EmailProviderInfo,
   IntegrationEntry,
   NotificationEntry,
   NotificationPreferenceEntry,
@@ -31,6 +32,7 @@ interface OutboxIntegrationsViewProps {
   jobs: BackgroundJobEntry[];
   jobsMigrationRequired: boolean;
   notifications: NotificationEntry[];
+  emailProvider?: EmailProviderInfo | null;
   notificationPreferences: NotificationPreferenceEntry[];
   prefsMigrationRequired: boolean;
   integrations: IntegrationEntry[];
@@ -45,6 +47,7 @@ interface OutboxIntegrationsViewProps {
     subject: string;
     body: string;
   }) => Promise<void>;
+  onRetryNotification: (notificationId: number) => Promise<void>;
   onSetNotificationPreference: (payload: {
     recipient: string;
     channel: 'in-app' | 'email' | 'sms';
@@ -66,6 +69,7 @@ export const OutboxIntegrationsView: React.FC<OutboxIntegrationsViewProps> = ({
   jobs,
   jobsMigrationRequired,
   notifications,
+  emailProvider,
   notificationPreferences,
   prefsMigrationRequired,
   integrations,
@@ -75,6 +79,7 @@ export const OutboxIntegrationsView: React.FC<OutboxIntegrationsViewProps> = ({
   onCancelJob,
   onRetryJob,
   onSendNotification,
+  onRetryNotification,
   onSetNotificationPreference,
   onRegisterIntegration,
   onRotateIntegrationSecret,
@@ -83,6 +88,7 @@ export const OutboxIntegrationsView: React.FC<OutboxIntegrationsViewProps> = ({
 }) => {
   const [testingId, setTestingId] = useState<number | null>(null);
   const [rotatingId, setRotatingId] = useState<number | null>(null);
+  const [retryingNotifId, setRetryingNotifId] = useState<number | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const [revealedSecret, setRevealedSecret] = useState<string | null>(null);
   const [copiedSecret, setCopiedSecret] = useState(false);
@@ -90,6 +96,8 @@ export const OutboxIntegrationsView: React.FC<OutboxIntegrationsViewProps> = ({
   const [channel, setChannel] = useState<'in-app' | 'email'>('in-app');
   const [recipient, setRecipient] = useState('');
   const [subject, setSubject] = useState('');
+  const [body, setBody] = useState('');
+  const [notifFilter, setNotifFilter] = useState<'all' | 'in-app' | 'email' | 'failed'>('all');
   const [prefRecipient, setPrefRecipient] = useState('');
   const [prefChannel, setPrefChannel] = useState<'in-app' | 'email' | 'sms'>('email');
   const [prefUnsubscribed, setPrefUnsubscribed] = useState(true);
@@ -100,6 +108,13 @@ export const OutboxIntegrationsView: React.FC<OutboxIntegrationsViewProps> = ({
   const [adapterKey, setAdapterKey] = useState('crm.sync');
   const [endpoint, setEndpoint] = useState('');
   const [dispatching, setDispatching] = useState(false);
+
+  const filteredNotifications = notifications.filter((n) => {
+    if (notifFilter === 'in-app') return n.channel === 'in-app';
+    if (notifFilter === 'email') return n.channel === 'email';
+    if (notifFilter === 'failed') return n.status === 'failed' || n.status === 'queued';
+    return true;
+  });
 
   const handleDispatch = async (simulateFailure: boolean) => {
     setDispatching(true);
@@ -117,10 +132,11 @@ export const OutboxIntegrationsView: React.FC<OutboxIntegrationsViewProps> = ({
       channel,
       recipient: recipient.trim(),
       subject: subject.trim(),
-      body: subject.trim(),
+      body: body.trim() || subject.trim(),
     });
     setRecipient('');
     setSubject('');
+    setBody('');
   };
 
   const handlePrefSubmit = async (e: React.FormEvent) => {
@@ -356,45 +372,91 @@ export const OutboxIntegrationsView: React.FC<OutboxIntegrationsViewProps> = ({
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         <Surface className="space-y-4">
-          <div className="flex items-center gap-2">
-            <Bell className="h-4 w-4 text-[var(--fc-primary)]" />
-            <h2 className="font-display text-base font-semibold text-[var(--fc-text)]">
-              Notifications ({notifications.length})
-            </h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Bell className="h-4 w-4 text-[var(--fc-primary)]" />
+              <h2 className="font-display text-base font-semibold text-[var(--fc-text)]">
+                Notifications ({notifications.length})
+              </h2>
+            </div>
+            <div className="flex items-center gap-1 rounded-lg bg-[var(--fc-surface-subtle)] p-1">
+              {(
+                [
+                  { id: 'all', label: 'All' },
+                  { id: 'in-app', label: 'In-App' },
+                  { id: 'email', label: 'Email' },
+                  { id: 'failed', label: 'Failed' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setNotifFilter(tab.id)}
+                  className={`whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                    notifFilter === tab.id
+                      ? 'bg-[var(--fc-surface)] text-[var(--fc-text)] shadow-2xs'
+                      : 'text-[var(--fc-muted)] hover:text-[var(--fc-text)]'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
           </div>
 
-          <form onSubmit={handleNotifySubmit} className="grid grid-cols-1 gap-2 sm:grid-cols-12">
-            <div className="sm:col-span-3">
-              <Select
-                aria-label="Notification channel"
-                value={channel}
-                onChange={(e) => setChannel(e.target.value as 'in-app' | 'email')}
-                className="w-full"
-              >
-                <option value="in-app">In-App</option>
-                <option value="email">Email</option>
-              </Select>
+          {channel === 'email' && emailProvider && (!emailProvider.configured || emailProvider.usingSandboxSender) && (
+            <div className="rounded-lg border border-[var(--fc-border)] bg-[var(--fc-surface-subtle)] px-3 py-2 text-xs text-[var(--fc-muted)]">
+              {!emailProvider.configured
+                ? 'Neither RESEND_API_KEY nor Gmail SMTP (GMAIL_USER + GMAIL_APP_PASSWORD) is configured — email notifications will be queued until configured.'
+                : emailProvider.ignoredPublicFromDomain
+                  ? `EMAIL_FROM uses unverified public domain (${emailProvider.ignoredPublicFromDomain}), so Resend automatically uses ${emailProvider.fromAddress} (sandbox mode). Verify a custom domain or configure Gmail SMTP (GMAIL_USER + GMAIL_APP_PASSWORD) to email external recipients.`
+                  : `Sender ${emailProvider.fromAddress} is in Resend sandbox mode: Resend rejects external recipients (HTTP 403) until a custom domain is verified or Gmail SMTP (GMAIL_USER + GMAIL_APP_PASSWORD) is configured.`}
             </div>
-            <div className="sm:col-span-4">
-              <Input
-                value={recipient}
-                onChange={(e) => setRecipient(e.target.value)}
-                placeholder="Recipient"
-                required
-              />
+          )}
+
+          <form onSubmit={handleNotifySubmit} className="space-y-2">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+              <div className="sm:col-span-3">
+                <Select
+                  aria-label="Notification channel"
+                  value={channel}
+                  onChange={(e) => setChannel(e.target.value as 'in-app' | 'email')}
+                  className="w-full"
+                >
+                  <option value="in-app">In-App</option>
+                  <option value="email">Email</option>
+                </Select>
+              </div>
+              <div className="sm:col-span-4">
+                <Input
+                  value={recipient}
+                  onChange={(e) => setRecipient(e.target.value)}
+                  placeholder="Recipient email or team"
+                  required
+                />
+              </div>
+              <div className="sm:col-span-5">
+                <Input
+                  value={subject}
+                  onChange={(e) => setSubject(e.target.value)}
+                  placeholder="Subject"
+                  required
+                />
+              </div>
             </div>
-            <div className="sm:col-span-3">
-              <Input
-                value={subject}
-                onChange={(e) => setSubject(e.target.value)}
-                placeholder="Subject"
-                required
-              />
-            </div>
-            <div className="sm:col-span-2">
-              <Button type="submit" variant="primary" className="w-full">
-                Send
-              </Button>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+              <div className="sm:col-span-10">
+                <Input
+                  value={body}
+                  onChange={(e) => setBody(e.target.value)}
+                  placeholder="Message body (optional — defaults to subject)"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <Button type="submit" variant="primary" className="w-full">
+                  Send
+                </Button>
+              </div>
             </div>
           </form>
 
@@ -457,21 +519,66 @@ export const OutboxIntegrationsView: React.FC<OutboxIntegrationsViewProps> = ({
             </div>
           )}
 
-          <div className="divide-y divide-[var(--fc-border)]">
-            {notifications.slice(0, 5).map((n) => (
-              <div key={n.id} className="flex items-center justify-between gap-2 py-2.5 text-xs">
-                <div>
-                  <div className="font-medium text-[var(--fc-text)]">{n.subject}</div>
-                  <div className="text-[var(--fc-muted)]">
-                    {n.channel} · {n.recipient}
+          <div className="max-h-80 divide-y divide-[var(--fc-border)] overflow-y-auto">
+            {filteredNotifications.length === 0 ? (
+              <p className="py-4 text-xs text-[var(--fc-muted)]">
+                No notifications match this filter.
+              </p>
+            ) : (
+              filteredNotifications.slice(0, 20).map((n) => (
+                <div key={n.id} className="space-y-1 py-2.5 text-xs">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="font-medium text-[var(--fc-text)]">{n.subject}</div>
+                      <div className="text-[var(--fc-muted)] tabular-nums">
+                        {n.channel} · {n.recipient}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <StatusLabel
+                        tone={
+                          n.status === 'failed'
+                            ? 'error'
+                            : n.status === 'queued'
+                              ? 'warning'
+                              : 'success'
+                        }
+                        label={n.status}
+                      />
+                      {(n.status === 'failed' || n.status === 'queued') && (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={retryingNotifId === n.id}
+                          onClick={async () => {
+                            setRetryingNotifId(n.id);
+                            try {
+                              await onRetryNotification(n.id);
+                            } finally {
+                              setRetryingNotifId(null);
+                            }
+                          }}
+                        >
+                          <RefreshCw
+                            className={`h-3 w-3 ${retryingNotifId === n.id ? 'animate-spin' : ''}`}
+                          />
+                          {retryingNotifId === n.id ? 'Retrying...' : 'Retry'}
+                        </Button>
+                      )}
+                    </div>
                   </div>
+                  {n.body && (
+                    <div
+                      className={`break-words text-[11px] ${
+                        n.status === 'failed' ? 'text-[var(--fc-error)]' : 'text-[var(--fc-muted)]'
+                      }`}
+                    >
+                      {n.body}
+                    </div>
+                  )}
                 </div>
-                <StatusLabel
-                  tone={n.status === 'failed' ? 'error' : 'success'}
-                  label={n.status}
-                />
-              </div>
-            ))}
+              ))
+            )}
           </div>
         </Surface>
 

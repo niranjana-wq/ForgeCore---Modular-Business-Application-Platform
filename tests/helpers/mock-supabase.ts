@@ -11,7 +11,7 @@ export interface MockAuthUserRecord {
 }
 
 interface Filter {
-  type: 'eq' | 'neq' | 'in' | 'is' | 'like' | 'gt' | 'lte';
+  type: 'eq' | 'neq' | 'in' | 'is' | 'like' | 'ilike' | 'gt' | 'lte';
   col: string;
   val: unknown;
 }
@@ -213,6 +213,11 @@ class MockQueryBuilder {
     return this;
   }
 
+  ilike(col: string, pattern: string) {
+    this.filters.push({ type: 'ilike', col, val: pattern });
+    return this;
+  }
+
   gt(col: string, val: unknown) {
     this.filters.push({ type: 'gt', col, val });
     return this;
@@ -267,6 +272,14 @@ class MockQueryBuilder {
         }
       } else if (f.type === 'like') {
         const regex = new RegExp(`^${String(f.val).replace(/%/g, '.*')}$`);
+        if (!regex.test(String(rv ?? ''))) return false;
+      } else if (f.type === 'ilike') {
+        const escaped = String(f.val)
+          .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+          .replace(/\\%/g, '.*')
+          .replace(/\\_/g, '.')
+          .replace(/%/g, '.*');
+        const regex = new RegExp(`^${escaped}$`, 'i');
         if (!regex.test(String(rv ?? ''))) return false;
       } else if (f.type === 'gt') {
         if (String(rv ?? '') <= String(f.val)) return false;

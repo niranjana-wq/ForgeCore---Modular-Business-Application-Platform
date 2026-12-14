@@ -5,7 +5,7 @@ drop policy if exists audit_logs_member_select on public.audit_logs;
 drop policy if exists tenant_records_member_all on public.tenant_records;
 drop policy if exists orgs_member_select on public.organizations;
 drop policy if exists users_self_select on public.users;
-drop function if exists public.is_active_org_member(bigint);
+drop function if exists public.is_active_org_member(bigint) cascade;
 drop table if exists public.tenant_records;
 drop table if exists public.tenant_modules;
 drop table if exists public.integration_records;

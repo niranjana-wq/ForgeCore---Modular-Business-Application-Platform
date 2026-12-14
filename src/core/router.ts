@@ -27,13 +27,35 @@ import {
   processBackgroundJobsForOrganization,
   testIntegrationAdapter,
 } from './outbox.ts';
-import { sendPlatformEmail } from './email.ts';
+import { getEmailProviderStatus, sendPlatformEmail } from './email.ts';
 import {
   encryptCredential,
   hashCredentialOrToken,
   validateWebhookEndpoint,
 } from './security.ts';
 import { resolveTenantQuotas } from '../apps/variations/registry.ts';
+
+function normalizeOrgName(name: string): string {
+  return name.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function escapeIlikePattern(value: string): string {
+  return value.replace(/[%_\\]/g, '\\$&');
+}
+
+function formatNotificationRow(n: Record<string, unknown>) {
+  return {
+    id: Number(n.id),
+    organizationId: Number(n.organization_id),
+    channel: String(n.channel),
+    recipient: String(n.recipient),
+    subject: String(n.subject),
+    body: String(n.body),
+    status: String(n.status),
+    correlationId: String(n.correlation_id),
+    createdAt: String(n.created_at),
+  };
+}
 
 function isMissingMigrationTableError(err: { code?: string; message?: string } | null | undefined): boolean {
   if (!err) return false;
@@ -272,12 +294,16 @@ apiRouter.get('/health', async (req: AuthRequest, res) => {
     }
   }
 
+  const emailStatus = getEmailProviderStatus();
+
   res.json({
     status: 'ok',
     service: 'forgecore-platform',
     backend: 'supabase',
     configured: cfg.configured,
     dbReady,
+    emailConfigured: emailStatus.configured,
+    emailProvider: emailStatus.provider,
     issue: keyWarning ?? dbError,
     correlation_id: req.correlationId,
     timestamp: new Date().toISOString(),
@@ -551,27 +577,80 @@ apiRouter.post('/organizations', async (req: AuthRequest, res) => {
   }
   try {
     const supabase = getSupabaseAdmin();
-    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const rawName = typeof req.body?.name === 'string' ? req.body.name.trim().replace(/\s+/g, ' ') : '';
     const appProfile =
       typeof req.body?.appProfile === 'string' && req.body.appProfile.trim()
         ? req.body.appProfile.trim()
         : 'core';
+    const requestedSlug =
+      typeof req.body?.slug === 'string' && req.body.slug.trim()
+        ? req.body.slug
+            .trim()
+            .toLowerCase()
+            .replace(/[^a-z0-9-]+/g, '-')
+            .replace(/(^-|-$)/g, '')
+        : '';
 
-    if (!name) {
-      sendApiError(res, 400, 'VALIDATION_ERROR', 'Organization name is required.', req.correlationId);
+    if (!rawName || rawName.length > 120) {
+      sendApiError(
+        res,
+        400,
+        'VALIDATION_ERROR',
+        'Organization name must be between 1 and 120 characters.',
+        req.correlationId,
+      );
       return;
     }
 
-    const baseSlug = name
+    const normalizedName = normalizeOrgName(rawName);
+    const { data: nameMatches } = await supabase
+      .from('organizations')
+      .select('id, name, slug')
+      .ilike('name', escapeIlikePattern(rawName))
+      .limit(20);
+
+    const duplicateByName = (nameMatches ?? []).find(
+      (org) => normalizeOrgName(String(org.name)) === normalizedName,
+    );
+    if (duplicateByName) {
+      sendApiError(
+        res,
+        409,
+        'DUPLICATE_ORGANIZATION',
+        `An organization named "${String(duplicateByName.name)}" already exists. Choose a unique organization name.`,
+        req.correlationId,
+      );
+      return;
+    }
+
+    const baseSlug = rawName
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/(^-|-$)/g, '');
-    const slug = `${baseSlug || 'org'}-${Date.now().toString(36)}`;
+    if (requestedSlug) {
+      const { data: slugMatch } = await supabase
+        .from('organizations')
+        .select('id, slug')
+        .eq('slug', requestedSlug)
+        .maybeSingle();
+      if (slugMatch) {
+        sendApiError(
+          res,
+          409,
+          'DUPLICATE_ORGANIZATION',
+          `An organization with slug "${requestedSlug}" already exists.`,
+          req.correlationId,
+        );
+        return;
+      }
+    }
+
+    const slug = requestedSlug || `${baseSlug || 'org'}-${Date.now().toString(36)}`;
 
     const { data: created, error } = await supabase
       .from('organizations')
       .insert({
-        name,
+        name: rawName,
         slug,
         app_profile: appProfile,
         settings_json: { isolation: 'shared-schema-org-scoped' },
@@ -579,7 +658,20 @@ apiRouter.post('/organizations', async (req: AuthRequest, res) => {
       .select()
       .single();
 
-    if (error || !created) throw new Error('Insert failed.');
+    if (error) {
+      if (error.code === '23505') {
+        sendApiError(
+          res,
+          409,
+          'DUPLICATE_ORGANIZATION',
+          `An organization named "${rawName}" already exists.`,
+          req.correlationId,
+        );
+        return;
+      }
+      throw new Error('Insert failed.');
+    }
+    if (!created) throw new Error('Insert failed.');
 
     const { data: userRow } = await supabase
       .from('users')
@@ -632,7 +724,30 @@ tenantRouter.patch('/organization', requirePermission('orgs.manage'), async (req
         : null;
 
     const updates: Record<string, unknown> = {};
-    if (name) updates.name = name;
+    if (name) {
+      const normalized = normalizeOrgName(name);
+      const { data: conflictRows } = await supabase
+        .from('organizations')
+        .select('id, name')
+        .ilike('name', escapeIlikePattern(name))
+        .neq('id', orgId)
+        .limit(20);
+
+      const conflict = (conflictRows ?? []).find(
+        (org) => normalizeOrgName(String(org.name)) === normalized,
+      );
+      if (conflict) {
+        sendApiError(
+          res,
+          409,
+          'DUPLICATE_ORGANIZATION',
+          `An organization named "${String(conflict.name)}" already exists.`,
+          req.correlationId,
+        );
+        return;
+      }
+      updates.name = name.replace(/\s+/g, ' ');
+    }
     if (appProfile) updates.app_profile = appProfile;
 
     if (rawQuotas) {
@@ -835,15 +950,19 @@ tenantRouter.post('/memberships', requirePermission('members.manage'), async (re
       text: `Hello ${displayName},\n\nYou have been invited to join ${req.tenant!.organizationName}. Sign in or create an account with ${email} on ForgeCore to claim your workspace access.`,
     });
 
-    await supabase.from('notification_records').insert({
-      organization_id: orgId,
-      channel: 'email',
-      recipient: email,
-      subject: `Workspace invite: ${req.tenant!.organizationName}`,
-      body: inviteEmailResult.detail,
-      status: inviteEmailResult.status,
-      correlation_id: req.correlationId ?? 'req',
-    });
+    const { data: inviteNotification } = await supabase
+      .from('notification_records')
+      .insert({
+        organization_id: orgId,
+        channel: 'email',
+        recipient: email,
+        subject: `Workspace invite: ${req.tenant!.organizationName}`,
+        body: inviteEmailResult.detail,
+        status: inviteEmailResult.status,
+        correlation_id: req.correlationId ?? 'req',
+      })
+      .select()
+      .single();
 
     await recordAuditEvent({
       organizationId: orgId,
@@ -853,10 +972,21 @@ tenantRouter.post('/memberships', requirePermission('members.manage'), async (re
       resourceType: 'organization_membership',
       resourceId: String(created.id),
       correlationId: req.correlationId ?? 'req',
-      metadata: { invited_email: email, email_status: inviteEmailResult.status },
+      metadata: {
+        invited_email: email,
+        email_status: inviteEmailResult.status,
+        email_detail: inviteEmailResult.detail,
+      },
     });
 
-    res.status(201).json({ membership: created, correlation_id: req.correlationId });
+    res.status(201).json({
+      membership: created,
+      emailDelivery: inviteEmailResult,
+      notification: inviteNotification
+        ? formatNotificationRow(inviteNotification as Record<string, unknown>)
+        : undefined,
+      correlation_id: req.correlationId,
+    });
   } catch (error) {
     console.error('Failed to invite member:', error);
     sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to invite member.', req.correlationId);
@@ -950,19 +1080,52 @@ tenantRouter.put(
       const orgId = req.tenant!.organizationId;
       const membershipId = Number(req.params.membershipId);
       if (!Number.isInteger(membershipId) || membershipId <= 0) {
-        sendApiError(res, 400, 'VALIDATION_ERROR', 'Valid membership ID is required.', req.correlationId);
+        sendApiError(
+          res,
+          400,
+          'VALIDATION_ERROR',
+          'Path parameter "membershipId" must be a positive integer.',
+          req.correlationId,
+        );
         return;
       }
-      const roleIds = Array.isArray(req.body?.roleIds)
-        ? [...new Set(req.body.roleIds.map((r: unknown) => Number(r)).filter((n: number) => Number.isInteger(n) && n > 0))]
-        : [];
+
+      if (!Array.isArray(req.body?.roleIds)) {
+        const usedSingularHint =
+          req.body?.roleId !== undefined ? ' Use "roleIds": [id] instead of "roleId".' : '';
+        sendApiError(
+          res,
+          400,
+          'VALIDATION_ERROR',
+          `Request body must provide a non-empty "roleIds" array of positive integer role IDs, e.g. { "roleIds": [2] }.${usedSingularHint}`,
+          req.correlationId,
+        );
+        return;
+      }
+
+      const rawRoleIds = req.body.roleIds as unknown[];
+      const invalidElements = rawRoleIds.filter(
+        (r) => !Number.isInteger(Number(r)) || Number(r) <= 0,
+      );
+      if (invalidElements.length > 0) {
+        sendApiError(
+          res,
+          400,
+          'VALIDATION_ERROR',
+          'All entries in "roleIds" must be positive integer role IDs.',
+          req.correlationId,
+        );
+        return;
+      }
+
+      const roleIds = [...new Set(rawRoleIds.map((r) => Number(r)))];
 
       if (roleIds.length === 0) {
         sendApiError(
           res,
           400,
           'VALIDATION_ERROR',
-          'At least one valid roleId must be assigned.',
+          'At least one role ID must be provided in "roleIds".',
           req.correlationId,
         );
         return;
@@ -987,7 +1150,15 @@ tenantRouter.put(
         .in('id', roleIds);
 
       if (!validRoles || validRoles.length !== roleIds.length) {
-        sendApiError(res, 400, 'VALIDATION_ERROR', 'All specified roleIds must belong to this organization.', req.correlationId);
+        const foundIds = new Set((validRoles ?? []).map((r) => Number(r.id)));
+        const invalidIds = roleIds.filter((id) => !foundIds.has(id));
+        sendApiError(
+          res,
+          400,
+          'VALIDATION_ERROR',
+          `Invalid or cross-organization roleIds: ${invalidIds.join(', ')}. Fetch valid roles from GET /api/v1/tenants/roles.`,
+          req.correlationId,
+        );
         return;
       }
 
@@ -997,7 +1168,7 @@ tenantRouter.put(
           res,
           400,
           'LAST_OWNER_PROTECTED',
-          'Cannot remove the Owner role from the last active organization owner.',
+          'Cannot remove the Organization Owner role from the last active owner. Assign another active member the Owner role first.',
           req.correlationId,
         );
         return;
@@ -2575,32 +2746,29 @@ tenantRouter.post('/jobs/:jobId/retry', requirePermission('jobs.dispatch'), asyn
   }
 });
 
-tenantRouter.get(
-  '/notifications',
-  requireAnyPermission('notifications.send', 'audit.read'),
-  async (req: AuthRequest, res) => {
+tenantRouter.get('/notifications', async (req: AuthRequest, res) => {
   try {
     const supabase = getSupabaseAdmin();
     const orgId = req.tenant!.organizationId;
-    const { data: rows } = await supabase
+    const perms = new Set(req.tenant!.permissions);
+    const canViewAll = perms.has('notifications.send') || perms.has('audit.read');
+
+    let query = supabase
       .from('notification_records')
       .select('*')
-      .eq('organization_id', orgId)
+      .eq('organization_id', orgId);
+
+    if (!canViewAll && req.user?.email) {
+      query = query.eq('recipient', req.user.email.trim().toLowerCase());
+    }
+
+    const { data: rows } = await query
       .order('id', { ascending: false })
       .limit(50);
 
     res.json({
-      notifications: (rows ?? []).map((n) => ({
-        id: Number(n.id),
-        organizationId: Number(n.organization_id),
-        channel: String(n.channel),
-        recipient: String(n.recipient),
-        subject: String(n.subject),
-        body: String(n.body),
-        status: String(n.status),
-        correlationId: String(n.correlation_id),
-        createdAt: String(n.created_at),
-      })),
+      notifications: (rows ?? []).map((n) => formatNotificationRow(n as Record<string, unknown>)),
+      emailProvider: getEmailProviderStatus(),
       correlation_id: req.correlationId,
     });
   } catch (error) {
@@ -2739,12 +2907,14 @@ tenantRouter.post('/notifications', requirePermission('notifications.send'), asy
     }
 
     let deliveryStatus: 'delivered' | 'queued' | 'failed' = 'delivered';
+    let deliveryDetail = 'Delivered to in-app notification inbox.';
     let storedBody = body || subject;
 
     const optedOut = await isRecipientUnsubscribed(supabase, orgId, recipient, channel);
     if (optedOut) {
       deliveryStatus = 'failed';
-      storedBody = `${storedBody} (Blocked: recipient unsubscribed from ${channel})`;
+      deliveryDetail = `Blocked: recipient unsubscribed from ${channel}`;
+      storedBody = `${storedBody} (${deliveryDetail})`;
     } else if (channel === 'email') {
       const emailResult = await sendPlatformEmail({
         to: recipient,
@@ -2752,6 +2922,7 @@ tenantRouter.post('/notifications', requirePermission('notifications.send'), asy
         text: storedBody,
       });
       deliveryStatus = emailResult.status;
+      deliveryDetail = emailResult.detail;
       storedBody = `${storedBody} (${emailResult.detail})`;
     }
 
@@ -2769,8 +2940,15 @@ tenantRouter.post('/notifications', requirePermission('notifications.send'), asy
       .select()
       .single();
 
-    if (error) throw new Error('Notification insert failed.');
-    res.status(201).json({ notification: created, correlation_id: req.correlationId });
+    if (error || !created) throw new Error('Notification insert failed.');
+    res.status(201).json({
+      notification: formatNotificationRow(created as Record<string, unknown>),
+      delivery: {
+        status: deliveryStatus,
+        detail: deliveryDetail,
+      },
+      correlation_id: req.correlationId,
+    });
   } catch (error) {
     console.error('Failed to send notification:', error);
     sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to send notification.', req.correlationId);
@@ -2817,7 +2995,7 @@ tenantRouter.post(
       }
 
       const cleanBaseBody = String(existing.body)
-        .replace(/\s*\((?:Retry:|Email provider|Recorded in queue|Blocked:)[\s\S]*$/i, '')
+        .replace(/\s*\((?:Retry:|Email provider|Resend |Recorded in queue|Blocked:)[\s\S]*$/i, '')
         .trim() || String(existing.subject);
 
       let nextStatus: 'delivered' | 'queued' | 'failed' = 'delivered';
@@ -2845,7 +3023,26 @@ tenantRouter.post(
         .single();
 
       if (error || !updated) throw new Error('Notification retry update failed.');
-      res.json({ notification: updated, correlation_id: req.correlationId });
+
+      await recordAuditEvent({
+        organizationId: orgId,
+        actorUserId: req.internalUserId,
+        actorEmail: req.user!.email,
+        action: 'NOTIFICATION_RETRIED',
+        resourceType: 'notification_record',
+        resourceId: String(notificationId),
+        correlationId: req.correlationId ?? 'req',
+        metadata: { channel, recipient, status: nextStatus, detail },
+      });
+
+      res.json({
+        notification: formatNotificationRow(updated as Record<string, unknown>),
+        delivery: {
+          status: nextStatus,
+          detail,
+        },
+        correlation_id: req.correlationId,
+      });
     } catch (error) {
       console.error('Failed to retry notification:', error);
       sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to retry notification.', req.correlationId);

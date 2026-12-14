@@ -17,7 +17,7 @@ jobs:
             echo "ERROR: .env file must not be tracked in git"
             exit 1
           fi
-          if git grep -nE 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9|re_[A-Za-z0-9_]{20,}' -- ':!package-lock.json'; then
+          if git grep -nE 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9|re_[A-Za-z0-9_]{20,}' -- ':!package-lock.json' ':!.github/workflows/ci.yml'; then
             echo "ERROR: Potential hardcoded Supabase JWT or Resend API key detected"
             exit 1
           fi
@@ -76,7 +76,7 @@ jobs:
           tags: forgecore-platform:${{ github.sha }}
       - name: Container smoke test
         run: |
-          docker run -d --name fc-smoke -p 3000:3000 -e NODE_ENV=test forgecore-platform:${{ github.sha }}
+          docker run -d --name fc-smoke -p 3000:3000 -e NODE_ENV=production forgecore-platform:${{ github.sha }}
           trap 'docker rm -f fc-smoke || true' EXIT
           for i in $(seq 1 20); do
             if curl -fsS http://127.0.0.1:3000/api/v1/health/live; then

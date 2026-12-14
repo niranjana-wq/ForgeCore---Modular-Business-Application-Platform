@@ -191,6 +191,42 @@ export const ErrorBanner: React.FC<{
   </div>
 );
 
+export const NoticeBanner: React.FC<{
+  tone?: 'warning' | 'success' | 'info';
+  message: string;
+  action?: React.ReactNode;
+  onDismiss?: () => void;
+}> = ({ tone = 'warning', message, action, onDismiss }) => {
+  const toneStyles =
+    tone === 'success'
+      ? 'border-[var(--fc-success)]/30 bg-[var(--fc-success)]/5 text-[var(--fc-success)]'
+      : tone === 'info'
+        ? 'border-[var(--fc-primary)]/30 bg-[var(--fc-primary)]/5 text-[var(--fc-text)]'
+        : 'border-[var(--fc-warning)]/40 bg-[var(--fc-warning)]/5 text-[var(--fc-warning)]';
+
+  const Icon = tone === 'success' ? CheckCircle2 : tone === 'info' ? Clock : AlertCircle;
+
+  return (
+    <div
+      role={tone === 'warning' ? 'alert' : 'status'}
+      className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-sm ${toneStyles}`}
+    >
+      <div className="flex min-w-0 flex-1 items-center gap-2">
+        <Icon className="h-4 w-4 shrink-0" />
+        <span className="break-words">{message}</span>
+      </div>
+      <div className="flex items-center gap-2 shrink-0">
+        {action}
+        {onDismiss && (
+          <Button size="sm" variant="ghost" onClick={onDismiss}>
+            Dismiss
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+};
+
 export const LoadingRows: React.FC<{ count?: number }> = ({ count = 4 }) => (
   <div className="space-y-2 rounded-xl border border-[var(--fc-border)] bg-[var(--fc-surface)] p-4">
     {Array.from({ length: count }).map((_, idx) => (

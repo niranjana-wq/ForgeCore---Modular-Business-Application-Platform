@@ -16,8 +16,16 @@ test('Live PostgreSQL: migrations up/down, RLS cross-tenant isolation, and audit
   const client = await pool.connect();
 
   try {
-    // Ensure Supabase-compatible auth.uid() stub exists on plain PostgreSQL 16 test DBs
+    // Ensure Supabase-compatible roles and auth.uid() stub exist on plain PostgreSQL 16 test DBs
     await client.query(`
+      do $$ begin
+        if not exists (select 1 from pg_roles where rolname = 'anon') then
+          create role anon nologin;
+        end if;
+        if not exists (select 1 from pg_roles where rolname = 'authenticated') then
+          create role authenticated nologin;
+        end if;
+      end $$;
       create schema if not exists auth;
       create or replace function auth.uid() returns uuid language sql stable as $$
         select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid;
@@ -29,7 +37,7 @@ test('Live PostgreSQL: migrations up/down, RLS cross-tenant isolation, and audit
       .filter((f) => f.endsWith('.sql') && !f.endsWith('.down.sql'))
       .sort();
 
-    // Apply all up migrations
+    // Apply all up migrations (001 through 006)
     for (const file of upFiles) {
       const sql = await fs.readFile(path.join(migrationsDir, file), 'utf8');
       await client.query(sql);
@@ -92,7 +100,6 @@ test('Live PostgreSQL: migrations up/down, RLS cross-tenant isolation, and audit
       [orgA],
     );
     const auditId = Number(auditIns.rows[0].id);
-
     await assert.rejects(
       () => client.query('update public.audit_logs set action = $1 where id = $2', ['tampered', auditId]),
       /append-only/,

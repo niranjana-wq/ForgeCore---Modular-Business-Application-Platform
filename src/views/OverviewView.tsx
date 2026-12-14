@@ -26,7 +26,7 @@ interface OverviewViewProps {
   records: TenantRecord[];
   outbox: OutboxEventEntry[];
   auditLogs: AuditLogEntry[];
-  onCreateOrganization: (name: string, appProfile: string) => Promise<void>;
+  onCreateOrganization: (name: string, appProfile: string) => Promise<boolean>;
   onNavigate: (section: string) => void;
 }
 
@@ -78,9 +78,11 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     if (!orgName.trim()) return;
     setSubmitting(true);
     try {
-      await onCreateOrganization(orgName.trim(), appProfile);
-      setOrgName('');
-      setShowCreateOrg(false);
+      const created = await onCreateOrganization(orgName.trim(), appProfile);
+      if (created) {
+        setOrgName('');
+        setShowCreateOrg(false);
+      }
     } finally {
       setSubmitting(false);
     }

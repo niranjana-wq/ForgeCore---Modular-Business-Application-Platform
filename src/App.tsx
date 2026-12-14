@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { User } from '@supabase/supabase-js';
 import {
   Activity,
+  Bell,
   Building2,
   KeyRound,
   Layers,
@@ -24,6 +25,7 @@ import {
   ForgeCoreApiError,
   type AuditLogEntry,
   type BackgroundJobEntry,
+  type EmailProviderInfo,
   type IntegrationEntry,
   type MembershipSummary,
   type NotificationEntry,
@@ -37,8 +39,9 @@ import {
   type TenantModule,
   type TenantRecord,
 } from './packages/forgecore-api-client/index.ts';
-import { Button, ErrorBanner, LoadingRows } from './packages/forgecore-ui/index.tsx';
+import { Button, ErrorBanner, LoadingRows, NoticeBanner } from './packages/forgecore-ui/index.tsx';
 import { AppShell, type ShellNavItem } from './packages/forgecore-app-shell/index.tsx';
+import { NotificationsInboxModal } from './components/NotificationsInboxModal.tsx';
 import { AuthLandingView } from './views/AuthLandingView.tsx';
 import { OverviewView } from './views/OverviewView.tsx';
 import { OrganizationsView } from './views/OrganizationsView.tsx';
@@ -83,6 +86,11 @@ export function App() {
   const [errorState, setErrorState] = useState<{ message: string; correlationId?: string } | null>(
     null,
   );
+  const [noticeState, setNoticeState] = useState<{
+    tone: 'warning' | 'success' | 'info';
+    message: string;
+  } | null>(null);
+  const [inboxOpen, setInboxOpen] = useState(false);
 
   // Tenant-scoped platform state
   const [members, setMembers] = useState<OrganizationMember[]>([]);
@@ -95,6 +103,7 @@ export function App() {
   const [jobs, setJobs] = useState<BackgroundJobEntry[]>([]);
   const [jobsMigrationRequired, setJobsMigrationRequired] = useState(false);
   const [notifications, setNotifications] = useState<NotificationEntry[]>([]);
+  const [emailProvider, setEmailProvider] = useState<EmailProviderInfo | null>(null);
   const [notificationPreferences, setNotificationPreferences] = useState<
     NotificationPreferenceEntry[]
   >([]);
@@ -207,7 +216,7 @@ export function App() {
             forgeCoreClient.getAuditLogs().catch(() => ({ auditLogs: [] })),
             forgeCoreClient.getOutbox().catch(() => ({ events: [] })),
             forgeCoreClient.getJobs().catch(() => ({ jobs: [], migrationRequired: false })),
-            forgeCoreClient.getNotifications().catch(() => ({ notifications: [] })),
+            forgeCoreClient.getNotifications().catch(() => ({ notifications: [], emailProvider: undefined })),
             forgeCoreClient
               .getNotificationPreferences()
               .catch(() => ({ preferences: [], migrationRequired: false })),
@@ -225,6 +234,7 @@ export function App() {
         setJobs(jobsRes.jobs);
         setJobsMigrationRequired(jobsRes.migrationRequired);
         setNotifications(notifRes.notifications);
+        setEmailProvider(notifRes.emailProvider ?? null);
         setNotificationPreferences(prefsRes.preferences);
         setPrefsMigrationRequired(prefsRes.migrationRequired);
         setIntegrations(intRes.integrations);
@@ -336,12 +346,20 @@ export function App() {
     await loadTenantBundle(orgId);
   };
 
-  const handleCreateOrg = async (name: string, appProfile: string) => {
+  const handleCreateOrg = async (name: string, appProfile: string): Promise<boolean> => {
+    setErrorState(null);
+    setNoticeState(null);
     try {
       const res = await forgeCoreClient.createOrganization({ name, appProfile });
       await loadAuthenticatedContext(res.organization.id);
+      setNoticeState({
+        tone: 'success',
+        message: `Organization "${res.organization.name}" created and active.`,
+      });
+      return true;
     } catch (err) {
       handleApiError(err);
+      return false;
     }
   };
 
@@ -354,12 +372,36 @@ export function App() {
     }
   };
 
-  const handleInviteMember = async (email: string, displayName: string, roleId?: number) => {
+  const handleInviteMember = async (
+    email: string,
+    displayName: string,
+    roleId?: number,
+  ): Promise<boolean> => {
+    setErrorState(null);
+    setNoticeState(null);
     try {
-      await forgeCoreClient.inviteMember({ email, displayName, roleId });
+      const res = await forgeCoreClient.inviteMember({ email, displayName, roleId });
       if (activeOrgId) await loadTenantBundle(activeOrgId);
+      if (res.emailDelivery?.status === 'failed') {
+        setNoticeState({
+          tone: 'warning',
+          message: `Member "${email}" was added as invited, but email delivery failed: ${res.emailDelivery.detail}`,
+        });
+      } else if (res.emailDelivery?.status === 'queued') {
+        setNoticeState({
+          tone: 'info',
+          message: `Member "${email}" was invited, and the invitation email was queued: ${res.emailDelivery.detail}`,
+        });
+      } else {
+        setNoticeState({
+          tone: 'success',
+          message: `Invitation sent to ${email}.`,
+        });
+      }
+      return true;
     } catch (err) {
       handleApiError(err);
+      return false;
     }
   };
 
@@ -573,9 +615,58 @@ export function App() {
     subject: string;
     body: string;
   }) => {
+    setErrorState(null);
+    setNoticeState(null);
     try {
-      await forgeCoreClient.sendNotification(payload);
+      const res = await forgeCoreClient.sendNotification(payload);
       if (activeOrgId) await loadTenantBundle(activeOrgId);
+      const status = res.delivery?.status ?? res.notification.status;
+      const detail = res.delivery?.detail ?? res.notification.body;
+      if (status === 'failed') {
+        setNoticeState({
+          tone: 'warning',
+          message: `Notification recorded, but delivery failed: ${detail}`,
+        });
+      } else if (status === 'queued') {
+        setNoticeState({
+          tone: 'info',
+          message: `Notification queued for ${payload.recipient}: ${detail}`,
+        });
+      } else {
+        setNoticeState({
+          tone: 'success',
+          message: `${payload.channel === 'email' ? 'Email' : 'In-app'} notification delivered to ${payload.recipient}.`,
+        });
+      }
+    } catch (err) {
+      handleApiError(err);
+    }
+  };
+
+  const handleRetryNotification = async (notificationId: number) => {
+    setErrorState(null);
+    setNoticeState(null);
+    try {
+      const res = await forgeCoreClient.retryNotification(notificationId);
+      if (activeOrgId) await loadTenantBundle(activeOrgId);
+      const status = res.delivery?.status ?? res.notification.status;
+      const detail = res.delivery?.detail ?? res.notification.body;
+      if (status === 'failed') {
+        setNoticeState({
+          tone: 'warning',
+          message: `Retry failed: ${detail}`,
+        });
+      } else if (status === 'queued') {
+        setNoticeState({
+          tone: 'info',
+          message: `Notification remains queued: ${detail}`,
+        });
+      } else {
+        setNoticeState({
+          tone: 'success',
+          message: `Notification #${notificationId} delivered on retry.`,
+        });
+      }
     } catch (err) {
       handleApiError(err);
     }
@@ -752,15 +843,31 @@ export function App() {
         await logOut();
       }}
       primaryAction={
-        <Button
-          size="sm"
-          variant="secondary"
-          disabled={loadingTenant}
-          onClick={() => (activeOrgId ? loadTenantBundle(activeOrgId) : loadAuthenticatedContext())}
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${loadingTenant ? 'animate-spin' : ''}`} />
-          Refresh
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => setInboxOpen(true)}
+            aria-label="Open notifications inbox"
+          >
+            <Bell className="h-3.5 w-3.5" />
+            <span>Inbox</span>
+            {notifications.length > 0 && (
+              <span className="font-mono text-[11px] text-[var(--fc-muted)] tabular-nums">
+                ({notifications.length})
+              </span>
+            )}
+          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={loadingTenant}
+            onClick={() => (activeOrgId ? loadTenantBundle(activeOrgId) : loadAuthenticatedContext())}
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loadingTenant ? 'animate-spin' : ''}`} />
+            Refresh
+          </Button>
+        </div>
       }
     >
       <div className="space-y-5">
@@ -769,6 +876,21 @@ export function App() {
             message={errorState.message}
             correlationId={errorState.correlationId}
             onDismiss={() => setErrorState(null)}
+          />
+        )}
+
+        {noticeState && (
+          <NoticeBanner
+            tone={noticeState.tone}
+            message={noticeState.message}
+            action={
+              noticeState.tone === 'warning' ? (
+                <Button size="sm" variant="secondary" onClick={() => setInboxOpen(true)}>
+                  View Inbox
+                </Button>
+              ) : undefined
+            }
+            onDismiss={() => setNoticeState(null)}
           />
         )}
 
@@ -845,6 +967,7 @@ export function App() {
             jobs={jobs}
             jobsMigrationRequired={jobsMigrationRequired}
             notifications={notifications}
+            emailProvider={emailProvider}
             notificationPreferences={notificationPreferences}
             prefsMigrationRequired={prefsMigrationRequired}
             integrations={integrations}
@@ -854,6 +977,7 @@ export function App() {
             onCancelJob={handleCancelJob}
             onRetryJob={handleRetryJob}
             onSendNotification={handleSendNotification}
+            onRetryNotification={handleRetryNotification}
             onSetNotificationPreference={handleSetNotificationPreference}
             onRegisterIntegration={handleRegisterIntegration}
             onRotateIntegrationSecret={handleRotateIntegrationSecret}
@@ -883,6 +1007,16 @@ export function App() {
           />
         )}
       </div>
+
+      <NotificationsInboxModal
+        open={inboxOpen}
+        notifications={notifications}
+        emailProvider={emailProvider}
+        canRetry={Boolean(activeMembership?.permissions.includes('notifications.send'))}
+        onClose={() => setInboxOpen(false)}
+        onRetryNotification={handleRetryNotification}
+        onOpenCompose={() => setActiveNav('outbox')}
+      />
     </AppShell>
   );
 }

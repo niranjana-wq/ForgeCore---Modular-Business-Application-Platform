@@ -131,6 +131,19 @@ export interface NotificationEntry {
   createdAt: string;
 }
 
+export interface EmailDeliveryInfo {
+  status: 'delivered' | 'queued' | 'failed';
+  detail: string;
+}
+
+export interface EmailProviderInfo {
+  provider?: 'smtp' | 'resend' | 'none';
+  configured: boolean;
+  usingSandboxSender: boolean;
+  fromAddress: string;
+  ignoredPublicFromDomain?: string | null;
+}
+
 export interface IntegrationEntry {
   id: number;
   organizationId: number;
@@ -310,7 +323,12 @@ export class ForgeCoreClient {
   }
 
   inviteMember(payload: { email: string; displayName?: string; roleId?: number }) {
-    return this.request('/tenants/memberships', {
+    return this.request<{
+      membership: { id: number; status: string };
+      emailDelivery?: EmailDeliveryInfo;
+      notification?: NotificationEntry;
+      correlation_id: string;
+    }>('/tenants/memberships', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
@@ -509,7 +527,10 @@ export class ForgeCoreClient {
     );
   }
 
-  getNotifications(): Promise<{ notifications: NotificationEntry[] }> {
+  getNotifications(): Promise<{
+    notifications: NotificationEntry[];
+    emailProvider?: EmailProviderInfo;
+  }> {
     return this.request('/tenants/notifications');
   }
 
@@ -540,17 +561,22 @@ export class ForgeCoreClient {
     subject: string;
     body: string;
   }) {
-    return this.request('/tenants/notifications', {
+    return this.request<{
+      notification: NotificationEntry;
+      delivery?: EmailDeliveryInfo;
+      correlation_id: string;
+    }>('/tenants/notifications', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
   }
 
   retryNotification(notificationId: number) {
-    return this.request<{ notification: NotificationEntry }>(
-      `/tenants/notifications/${notificationId}/retry`,
-      { method: 'POST' },
-    );
+    return this.request<{
+      notification: NotificationEntry;
+      delivery?: EmailDeliveryInfo;
+      correlation_id: string;
+    }>(`/tenants/notifications/${notificationId}/retry`, { method: 'POST' });
   }
 
   getIntegrations(): Promise<{ integrations: IntegrationEntry[] }> {

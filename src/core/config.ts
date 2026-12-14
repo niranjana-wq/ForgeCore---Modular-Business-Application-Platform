@@ -19,6 +19,13 @@ const EnvSchema = z.object({
   FORGECORE_ENCRYPTION_KEY: z.string().default(''),
   RESEND_API_KEY: z.string().default(''),
   EMAIL_FROM: z.string().default('ForgeCore <onboarding@resend.dev>'),
+  GMAIL_USER: z.string().default(''),
+  GMAIL_APP_PASSWORD: z.string().default(''),
+  SMTP_HOST: z.string().default(''),
+  SMTP_PORT: z.string().default(''),
+  SMTP_SECURE: z.string().default(''),
+  SMTP_USER: z.string().default(''),
+  SMTP_PASS: z.string().default(''),
   WORKER_ID: z.string().default('worker-local-1'),
   WORKER_POLL_INTERVAL_MS: z.coerce.number().int().min(500).max(60000).default(5000),
   WORKER_LEASE_SECONDS: z.coerce.number().int().min(5).max(3600).default(30),
@@ -67,6 +74,8 @@ const SECRET_KEY_PARTS = [
   'credential',
   'service_role',
   'encryption_key',
+  'smtp_pass',
+  'app_password',
 ];
 
 export function redactLogContext(input: Record<string, unknown>): Record<string, unknown> {

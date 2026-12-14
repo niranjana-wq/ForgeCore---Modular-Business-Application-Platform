@@ -47,18 +47,69 @@ export function buildOpenApiSpec(basePath = '/api/v1') {
         get: { summary: 'Get authenticated user profile and memberships' },
         patch: { summary: 'Update display name' },
       },
-      '/organizations': { post: { summary: 'Create organization with default roles and modules' } },
+      '/organizations': {
+        post: {
+          summary: 'Create organization with default roles and modules (returns 409 on duplicate name/slug)',
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['name'],
+                  properties: {
+                    name: { type: 'string', minLength: 1, maxLength: 120 },
+                    appProfile: { type: 'string', enum: ['core', 'leadflow', 'hrflow'] },
+                    slug: { type: 'string' },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            '201': { description: 'Organization provisioned' },
+            '400': { description: 'Validation error' },
+            '409': { description: 'Duplicate organization name or slug' },
+          },
+        },
+      },
       '/tenants/organization': { patch: { summary: 'Update organization settings and usage quotas' } },
       '/tenants/memberships': {
         get: { summary: 'List organization members and roles' },
-        post: { summary: 'Invite or add a member (quota-enforced)' },
+        post: { summary: 'Invite or add a member (quota-enforced, returns emailDelivery summary)' },
       },
       '/tenants/memberships/{membershipId}': {
         patch: { summary: 'Update membership status (active, invited, suspended, revoked)' },
         delete: { summary: 'Remove organization membership' },
       },
       '/tenants/memberships/{membershipId}/roles': {
-        put: { summary: 'Assign roles to organization membership (escalation-guarded)' },
+        put: {
+          summary: 'Assign roles to organization membership (escalation-guarded & last-owner protected)',
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['roleIds'],
+                  properties: {
+                    roleIds: {
+                      type: 'array',
+                      minItems: 1,
+                      items: { type: 'integer', minimum: 1 },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            '200': { description: 'Roles updated' },
+            '400': { description: 'Invalid roleIds payload or LAST_OWNER_PROTECTED' },
+            '403': { description: 'Privilege escalation denied or missing members.manage permission' },
+            '404': { description: 'Membership not found in active organization' },
+          },
+        },
       },
       '/tenants/roles': {
         get: { summary: 'List organization roles and permissions' },
@@ -97,8 +148,8 @@ export function buildOpenApiSpec(basePath = '/api/v1') {
       '/tenants/jobs/{jobId}/cancel': { post: { summary: 'Cancel queued background job' } },
       '/tenants/jobs/{jobId}/retry': { post: { summary: 'Re-queue failed or dead-letter background job' } },
       '/tenants/notifications': {
-        get: { summary: 'List notification delivery records' },
-        post: { summary: 'Send in-app or email notification' },
+        get: { summary: 'List notification delivery records (inbox scoped for non-admin members)' },
+        post: { summary: 'Send in-app or email notification with delivery outcome' },
       },
       '/tenants/notifications/{notificationId}/retry': {
         post: { summary: 'Retry a queued or failed notification delivery' },

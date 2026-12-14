@@ -297,6 +297,7 @@ test('API exposes OpenAPI 3.1 spec, liveness, and startup probes', async () => {
     assert.equal(spec.openapi, '3.1.0');
     assert.ok(spec.paths['/tenants/records']);
   } finally {
+    server.closeAllConnections?.();
     await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
   }
 });

@@ -20,7 +20,7 @@ interface OrganizationsViewProps {
   members: OrganizationMember[];
   roles: RoleDefinition[];
   onUpdateOrg: (name: string, appProfile: string, quotas: TenantQuotas) => Promise<void>;
-  onInviteMember: (email: string, displayName: string, roleId?: number) => Promise<void>;
+  onInviteMember: (email: string, displayName: string, roleId?: number) => Promise<boolean>;
   onChangeMemberStatus: (
     membershipId: number,
     status: 'active' | 'invited' | 'suspended',
@@ -50,9 +50,16 @@ export const OrganizationsView: React.FC<OrganizationsViewProps> = ({
   const [maxApiKeys, setMaxApiKeys] = useState(String(initialQuotas.maxApiKeys));
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteName, setInviteName] = useState('');
-  const [roleId, setRoleId] = useState<number>(roles[0]?.id ?? 0);
+  const [roleId, setRoleId] = useState<number>(0);
   const [savingOrg, setSavingOrg] = useState(false);
   const [inviting, setInviting] = useState(false);
+
+  const selectedInviteRoleId =
+    roleId || roles.find((r) => r.key === 'operator')?.id || roles[0]?.id || 0;
+
+  const activeOwnerCount = members.filter(
+    (m) => m.status === 'active' && m.roles.some((r) => r.key === 'owner'),
+  ).length;
 
   const handleOrgSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -75,10 +82,16 @@ export const OrganizationsView: React.FC<OrganizationsViewProps> = ({
     if (!inviteEmail.trim()) return;
     setInviting(true);
     try {
-      await onInviteMember(inviteEmail.trim(), inviteName.trim(), roleId || undefined);
-      setInviteEmail('');
-      setInviteName('');
-      setPanel('none');
+      const ok = await onInviteMember(
+        inviteEmail.trim(),
+        inviteName.trim(),
+        selectedInviteRoleId || undefined,
+      );
+      if (ok) {
+        setInviteEmail('');
+        setInviteName('');
+        setPanel('none');
+      }
     } finally {
       setInviting(false);
     }
@@ -230,7 +243,7 @@ export const OrganizationsView: React.FC<OrganizationsViewProps> = ({
               </label>
               <Select
                 id="invite-role"
-                value={roleId}
+                value={selectedInviteRoleId}
                 onChange={(e) => setRoleId(Number(e.target.value))}
                 className="w-full"
               >
@@ -270,31 +283,56 @@ export const OrganizationsView: React.FC<OrganizationsViewProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--fc-border)]">
-              {members.map((m) => (
+              {members.map((m) => {
+                const isLastActiveOwner =
+                  m.status === 'active' &&
+                  m.roles.some((r) => r.key === 'owner') &&
+                  activeOwnerCount <= 1;
+                const isCurrentSelf = m.id === activeMembership.membershipId;
+
+                return (
                 <tr key={m.id} className="hover:bg-[var(--fc-surface-subtle)]/40">
                   <td className="px-5 py-3">
                     <div className="font-medium text-[var(--fc-text)]">{m.displayName}</div>
                     <div className="text-xs text-[var(--fc-muted)]">{m.email}</div>
                   </td>
                   <td className="px-5 py-3 text-xs text-[var(--fc-text)]">
-                    <Select
-                      aria-label={`Role for ${m.email}`}
-                      value={m.roles[0]?.id ?? ''}
-                      onChange={(e) => {
-                        const nextRoleId = Number(e.target.value);
-                        if (nextRoleId > 0) {
-                          onChangeMemberRole(m.id, nextRoleId);
+                    <div className="space-y-1">
+                      <Select
+                        aria-label={`Role for ${m.email}`}
+                        value={m.roles[0]?.id ?? ''}
+                        disabled={isLastActiveOwner}
+                        title={
+                          isLastActiveOwner
+                            ? 'Assign another active member the Owner role before changing the sole owner role.'
+                            : undefined
                         }
-                      }}
-                      className="min-h-[34px] py-1 text-xs"
-                    >
-                      {m.roles.length === 0 && <option value="">Unassigned</option>}
-                      {roles.map((r) => (
-                        <option key={r.id} value={r.id}>
-                          {r.name}
-                        </option>
-                      ))}
-                    </Select>
+                        onChange={(e) => {
+                          const nextRoleId = Number(e.target.value);
+                          if (nextRoleId > 0) {
+                            onChangeMemberRole(m.id, nextRoleId);
+                          }
+                        }}
+                        className="min-h-[34px] py-1 text-xs"
+                      >
+                        {m.roles.length === 0 && <option value="">Unassigned</option>}
+                        {roles.map((r) => (
+                          <option key={r.id} value={r.id}>
+                            {r.name}
+                          </option>
+                        ))}
+                      </Select>
+                      {isLastActiveOwner && (
+                        <div className="text-[11px] text-[var(--fc-muted)]">
+                          Last active owner (protected)
+                        </div>
+                      )}
+                      {m.roles.length > 1 && (
+                        <div className="text-[11px] text-[var(--fc-muted)]">
+                          +{m.roles.length - 1} additional role(s)
+                        </div>
+                      )}
+                    </div>
                   </td>
                   <td className="px-5 py-3">
                     <StatusLabel
@@ -313,6 +351,12 @@ export const OrganizationsView: React.FC<OrganizationsViewProps> = ({
                       <Select
                         aria-label={`Membership status for ${m.email}`}
                         value={m.status}
+                        disabled={isCurrentSelf || isLastActiveOwner}
+                        title={
+                          isCurrentSelf
+                            ? 'Active session membership cannot be suspended by itself.'
+                            : undefined
+                        }
                         onChange={(e) =>
                           onChangeMemberStatus(
                             m.id,
@@ -365,7 +409,8 @@ export const OrganizationsView: React.FC<OrganizationsViewProps> = ({
                     </div>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>

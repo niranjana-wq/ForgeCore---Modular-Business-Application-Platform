@@ -7,7 +7,11 @@ import test from 'node:test';
 import express from 'express';
 import { createApiApp } from '../src/app-server.ts';
 import { createStructuredLogger, loadRuntimeConfig } from '../src/core/config.ts';
-import { sendPlatformEmail } from '../src/core/email.ts';
+import {
+  _setSmtpTransporterFactoryForTest,
+  getEmailProviderStatus,
+  sendPlatformEmail,
+} from '../src/core/email.ts';
 import {
   dispatchOutboxForOrganization,
   enqueueOutboxEvent,
@@ -1032,3 +1036,342 @@ test('Phase 1 Final Hardening: owner-role protection, last-owner guard, param va
     await srv.close();
   }
 });
+
+test('Manual QA Regression: Duplicate org 409, email sandbox diagnostics & transient retry, viewer inbox scoping, and membership role validation', async () => {
+  const mockDb = new InMemorySupabase();
+  setSupabaseAdminForTest(mockDb.asSupabaseClient());
+  const srv = await startTestServer(createApiApp());
+  const origFetch = globalThis.fetch;
+
+  try {
+    const owner = mockDb.seedUserAndSignIn('qa@acme.test', 'Password123!', 'QA Owner');
+    const me = await apiJson<{ memberships: { membershipId: number; organizationId: number }[] }>(
+      srv.baseUrl,
+      '/me',
+      { token: owner.token },
+    );
+    const baseOrgId = me.data.memberships[0].organizationId;
+
+    // 1. Duplicate organization creation returns 409 DUPLICATE_ORGANIZATION
+    const org1 = await apiJson<{ organization: { id: number; name: string } }>(
+      srv.baseUrl,
+      '/organizations',
+      {
+        method: 'POST',
+        token: owner.token,
+        body: { name: 'Acme Operations', appProfile: 'core' },
+      },
+    );
+    assert.equal(org1.status, 201);
+
+    const dupOrgExact = await apiJson<{ error: { code: string; message: string } }>(
+      srv.baseUrl,
+      '/organizations',
+      {
+        method: 'POST',
+        token: owner.token,
+        body: { name: '  acme   operations  ', appProfile: 'leadflow' },
+      },
+    );
+    assert.equal(dupOrgExact.status, 409);
+    assert.equal(dupOrgExact.data.error.code, 'DUPLICATE_ORGANIZATION');
+    assert.match(dupOrgExact.data.error.message, /already exists/i);
+
+    const renameConflict = await apiJson<{ error: { code: string } }>(
+      srv.baseUrl,
+      '/tenants/organization',
+      {
+        method: 'PATCH',
+        token: owner.token,
+        orgId: baseOrgId,
+        body: { name: 'Acme Operations' },
+      },
+    );
+    assert.equal(renameConflict.status, 409);
+    assert.equal(renameConflict.data.error.code, 'DUPLICATE_ORGANIZATION');
+
+    // 2 & 3. Resend sandbox 403 diagnostics, transient 503 auto-retry, and invite email delivery surfacing
+    process.env.RESEND_API_KEY = 're_test_qa_key';
+    let resendCalls = 0;
+    let resendMode: 'sandbox-403' | 'transient-then-ok' | 'ok' = 'sandbox-403';
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === 'https://api.resend.com/emails') {
+        resendCalls += 1;
+        if (resendMode === 'sandbox-403') {
+          return new Response(
+            JSON.stringify({
+              statusCode: 403,
+              message:
+                'You can only send testing emails to your own email address (owner@gmail.com). To send emails to other recipients, please verify a domain at resend.com/domains.',
+            }),
+            { status: 403, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (resendMode === 'transient-then-ok') {
+          if (resendCalls === 1) {
+            return new Response('Service temporarily unavailable', { status: 503 });
+          }
+          return new Response(JSON.stringify({ id: 'email_retry_ok' }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ id: 'email_ok' }), { status: 200 });
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    const rolesRes = await apiJson<{ roles: { id: number; key: string }[] }>(
+      srv.baseUrl,
+      '/tenants/roles',
+      { token: owner.token, orgId: baseOrgId },
+    );
+    const ownerRoleId = rolesRes.data.roles.find((r) => r.key === 'owner')!.id;
+    const viewerRoleId = rolesRes.data.roles.find((r) => r.key === 'viewer')!.id;
+
+    // Invite member while Resend is in sandbox mode -> 201 membership created, emailDelivery reports failed with actionable hint
+    const inviteRes = await apiJson<{
+      membership: { id: number };
+      emailDelivery: { status: string; detail: string };
+      notification: { id: number; status: string };
+    }>(srv.baseUrl, '/tenants/memberships', {
+      method: 'POST',
+      token: owner.token,
+      orgId: baseOrgId,
+      body: { email: 'colleague@external.test', displayName: 'Colleague', roleId: viewerRoleId },
+    });
+    assert.equal(inviteRes.status, 201);
+    assert.equal(inviteRes.data.emailDelivery.status, 'failed');
+    assert.match(inviteRes.data.emailDelivery.detail, /sandbox restriction|Verify your EMAIL_FROM domain/i);
+    assert.equal(inviteRes.data.notification.status, 'failed');
+
+    // Transient 503 automatically retries once and succeeds
+    resendCalls = 0;
+    resendMode = 'transient-then-ok';
+    const transientRes = await sendPlatformEmail({
+      to: 'colleague@external.test',
+      subject: 'Transient Recovery',
+      text: 'Hello',
+    });
+    assert.equal(transientRes.status, 'delivered');
+    assert.equal(resendCalls, 2);
+
+    // Retry the failed invitation notification -> delivered
+    resendMode = 'ok';
+    const retryInviteNotif = await apiJson<{
+      notification: { status: string };
+      delivery: { status: string };
+    }>(srv.baseUrl, `/tenants/notifications/${inviteRes.data.notification.id}/retry`, {
+      method: 'POST',
+      token: owner.token,
+      orgId: baseOrgId,
+    });
+    assert.equal(retryInviteNotif.status, 200);
+    assert.equal(retryInviteNotif.data.notification.status, 'delivered');
+    assert.equal(retryInviteNotif.data.delivery.status, 'delivered');
+
+    // 4. Viewer member can view their own notifications via GET /tenants/notifications (without seeing others)
+    const viewerUser = mockDb.seedUserAndSignIn('colleague@external.test', 'Password123!', 'Colleague');
+    await apiJson(srv.baseUrl, '/me', { token: viewerUser.token });
+
+    await apiJson(srv.baseUrl, '/tenants/notifications', {
+      method: 'POST',
+      token: owner.token,
+      orgId: baseOrgId,
+      body: { channel: 'in-app', recipient: 'colleague@external.test', subject: 'Welcome Colleague', body: 'In-app welcome' },
+    });
+    await apiJson(srv.baseUrl, '/tenants/notifications', {
+      method: 'POST',
+      token: owner.token,
+      orgId: baseOrgId,
+      body: { channel: 'in-app', recipient: 'qa@acme.test', subject: 'Owner Only Secret', body: 'Private' },
+    });
+
+    const viewerInbox = await apiJson<{ notifications: { recipient: string; subject: string }[] }>(
+      srv.baseUrl,
+      '/tenants/notifications',
+      { token: viewerUser.token, orgId: baseOrgId },
+    );
+    assert.equal(viewerInbox.status, 200);
+    assert.ok(viewerInbox.data.notifications.some((n) => n.subject === 'Welcome Colleague'));
+    assert.equal(
+      viewerInbox.data.notifications.some((n) => n.subject === 'Owner Only Secret'),
+      false,
+    );
+
+    // 5. Membership role assignment validation messages & promoting second owner unlocks demoting first owner
+    const colleagueMembershipId = inviteRes.data.membership.id;
+
+    const singularRoleErr = await apiJson<{ error: { code: string; message: string } }>(
+      srv.baseUrl,
+      `/tenants/memberships/${colleagueMembershipId}/roles`,
+      {
+        method: 'PUT',
+        token: owner.token,
+        orgId: baseOrgId,
+        body: { roleId: viewerRoleId },
+      },
+    );
+    assert.equal(singularRoleErr.status, 400);
+    assert.equal(singularRoleErr.data.error.code, 'VALIDATION_ERROR');
+    assert.match(singularRoleErr.data.error.message, /Use "roleIds": \[id\] instead of "roleId"/);
+
+    const invalidRoleErr = await apiJson<{ error: { code: string; message: string } }>(
+      srv.baseUrl,
+      `/tenants/memberships/${colleagueMembershipId}/roles`,
+      {
+        method: 'PUT',
+        token: owner.token,
+        orgId: baseOrgId,
+        body: { roleIds: [999999] },
+      },
+    );
+    assert.equal(invalidRoleErr.status, 400);
+    assert.match(invalidRoleErr.data.error.message, /999999/);
+
+    // Promote colleague to Owner, then first owner can safely change their own role to Viewer
+    const promoteColleague = await apiJson<{ roles: { key: string }[] }>(
+      srv.baseUrl,
+      `/tenants/memberships/${colleagueMembershipId}/roles`,
+      {
+        method: 'PUT',
+        token: owner.token,
+        orgId: baseOrgId,
+        body: { roleIds: [ownerRoleId] },
+      },
+    );
+    assert.equal(promoteColleague.status, 200);
+
+    const ownerMembershipId = me.data.memberships[0].membershipId;
+    const demoteFirstOwner = await apiJson<{ roles: { key: string }[] }>(
+      srv.baseUrl,
+      `/tenants/memberships/${ownerMembershipId}/roles`,
+      {
+        method: 'PUT',
+        token: owner.token,
+        orgId: baseOrgId,
+        body: { roleIds: [viewerRoleId] },
+      },
+    );
+    assert.equal(demoteFirstOwner.status, 200);
+    assert.equal(demoteFirstOwner.data.roles[0].key, 'viewer');
+  } finally {
+    delete process.env.RESEND_API_KEY;
+    globalThis.fetch = origFetch;
+    setSupabaseAdminForTest(null);
+    await srv.close();
+  }
+});
+
+test('Email Delivery: unverified gmail.com EMAIL_FROM falls back to onboarding@resend.dev and Gmail SMTP is supported', async () => {
+  const origFetch = globalThis.fetch;
+  const savedEnv = {
+    RESEND_API_KEY: process.env.RESEND_API_KEY,
+    EMAIL_FROM: process.env.EMAIL_FROM,
+    GMAIL_USER: process.env.GMAIL_USER,
+    GMAIL_APP_PASSWORD: process.env.GMAIL_APP_PASSWORD,
+    SMTP_HOST: process.env.SMTP_HOST,
+    SMTP_USER: process.env.SMTP_USER,
+    SMTP_PASS: process.env.SMTP_PASS,
+  };
+
+  try {
+    // 1. Resend with EMAIL_FROM set to a @gmail.com address -> automatically avoids unverified domain 403 by using onboarding@resend.dev
+    delete process.env.GMAIL_USER;
+    delete process.env.GMAIL_APP_PASSWORD;
+    delete process.env.SMTP_HOST;
+    delete process.env.SMTP_USER;
+    delete process.env.SMTP_PASS;
+    process.env.RESEND_API_KEY = '"re_test_key"';
+    process.env.EMAIL_FROM = 'Owner <owner@gmail.com>';
+
+    const resendStatus = getEmailProviderStatus();
+    assert.equal(resendStatus.provider, 'resend');
+    assert.equal(resendStatus.configured, true);
+    assert.equal(resendStatus.usingSandboxSender, true);
+    assert.equal(resendStatus.ignoredPublicFromDomain, 'gmail.com');
+    assert.equal(resendStatus.fromAddress, 'ForgeCore <onboarding@resend.dev>');
+
+    let capturedFrom = '';
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const payload = JSON.parse(String(init?.body ?? '{}')) as { from?: string };
+      capturedFrom = payload.from ?? '';
+      return new Response(JSON.stringify({ id: 'resend_fallback_ok' }), { status: 200 });
+    }) as typeof fetch;
+
+    const resendResult = await sendPlatformEmail({
+      to: 'owner@gmail.com',
+      subject: 'Self Test',
+      text: 'Works without gmail.com 403',
+    });
+    assert.equal(resendResult.status, 'delivered');
+    assert.equal(capturedFrom, 'ForgeCore <onboarding@resend.dev>');
+    assert.match(resendResult.detail, /onboarding@resend\.dev/i);
+
+    // 2. Gmail SMTP via GMAIL_USER + GMAIL_APP_PASSWORD (strips spaces in App Password and configures smtp.gmail.com:465)
+    process.env.GMAIL_USER = 'owner@gmail.com';
+    process.env.GMAIL_APP_PASSWORD = 'abcd efgh ijkl mnop';
+    const smtpStatus = getEmailProviderStatus();
+    assert.equal(smtpStatus.provider, 'smtp');
+    assert.equal(smtpStatus.configured, true);
+    assert.equal(smtpStatus.usingSandboxSender, false);
+    assert.equal(smtpStatus.ignoredPublicFromDomain, null);
+
+    let capturedSmtpHost = '';
+    let capturedSmtpPort = 0;
+    let capturedSmtpPass = '';
+    let sentMailTo = '';
+    _setSmtpTransporterFactoryForTest((cfg) => {
+      capturedSmtpHost = cfg.host;
+      capturedSmtpPort = cfg.port;
+      capturedSmtpPass = cfg.pass;
+      return {
+        async sendMail(mail) {
+          sentMailTo = mail.to;
+          return { messageId: 'msg-1' };
+        },
+      };
+    });
+
+    const smtpResult = await sendPlatformEmail({
+      to: 'colleague@external.test',
+      subject: 'Invite',
+      text: 'Welcome via Gmail SMTP',
+    });
+    assert.equal(smtpResult.status, 'delivered');
+    assert.equal(capturedSmtpHost, 'smtp.gmail.com');
+    assert.equal(capturedSmtpPort, 465);
+    assert.equal(capturedSmtpPass, 'abcdefghijklmnop');
+    assert.equal(sentMailTo, 'colleague@external.test');
+    assert.match(smtpResult.detail, /smtp\.gmail\.com/i);
+
+    // 3. Invalid Gmail App Password (EAUTH) surfaces actionable 2FA/App Password guidance
+    _setSmtpTransporterFactoryForTest(() => ({
+      async sendMail() {
+        const err = new Error('535-5.7.8 Username and Password not accepted') as Error & {
+          code?: string;
+          responseCode?: number;
+        };
+        err.code = 'EAUTH';
+        err.responseCode = 535;
+        throw err;
+      },
+    }));
+
+    const authFail = await sendPlatformEmail({
+      to: 'colleague@external.test',
+      subject: 'Invite',
+      text: 'Welcome',
+    });
+    assert.equal(authFail.status, 'failed');
+    assert.match(authFail.detail, /Google App Password/i);
+  } finally {
+    _setSmtpTransporterFactoryForTest(null);
+    globalThis.fetch = origFetch;
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
+
