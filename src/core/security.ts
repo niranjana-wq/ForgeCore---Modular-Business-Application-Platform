@@ -12,6 +12,8 @@ const SENSITIVE_KEY_FRAGMENTS = [
   'credential',
   'service_role',
   'encryption_key',
+  'smtp_pass',
+  'app_password',
 ];
 
 export function scrubMetadata(input: Record<string, unknown>): Record<string, unknown> {

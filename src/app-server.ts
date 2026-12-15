@@ -5,6 +5,7 @@ import { createStructuredLogger, loadRuntimeConfig } from './core/config.ts';
 import { buildOpenApiSpec } from './core/openapi.ts';
 import { attachCorrelationId, type AuthRequest } from './middleware/auth.ts';
 import { apiRouter } from './core/router.ts';
+import { getEmailProviderStatus } from './core/email.ts';
 import {
   getPublicSupabaseConfig,
   getServiceKeyRoleWarning,
@@ -18,9 +19,36 @@ export function createApiApp() {
   const app = express();
   app.set('trust proxy', 1);
 
+  const supabaseOrigin = (() => {
+    const raw = (config.SUPABASE_URL || config.VITE_SUPABASE_URL || '').trim();
+    if (!raw) return null;
+    try {
+      return new URL(raw).origin;
+    } catch {
+      return null;
+    }
+  })();
+
   app.use(
     helmet({
-      contentSecurityPolicy: config.isProductionLike ? undefined : false,
+      contentSecurityPolicy: config.isProductionLike
+        ? {
+            directives: {
+              defaultSrc: ["'self'"],
+              scriptSrc: ["'self'"],
+              styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+              fontSrc: ["'self'", 'https://fonts.gstatic.com', 'data:'],
+              imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
+              connectSrc: [
+                "'self'",
+                ...(supabaseOrigin ? [supabaseOrigin] : []),
+                'https://*.supabase.co',
+                'wss://*.supabase.co',
+              ],
+              frameAncestors: ["'self'", 'https://aistudio.google.com', 'https://*.googleusercontent.com'],
+            },
+          }
+        : false,
       crossOriginEmbedderPolicy: false,
     }),
   );
@@ -81,6 +109,10 @@ export function createApiApp() {
   app.use(express.json({ limit: '2mb' }));
   app.use(attachCorrelationId);
 
+  let httpRequestsTotal = 0;
+  let httpErrorsTotal = 0;
+  let rateLimitedTotal = 0;
+
   app.use((req: AuthRequest, res, next) => {
     if (!req.originalUrl.startsWith('/api')) {
       next();
@@ -88,6 +120,9 @@ export function createApiApp() {
     }
     const started = Date.now();
     res.on('finish', () => {
+      httpRequestsTotal += 1;
+      if (res.statusCode >= 500) httpErrorsTotal += 1;
+      if (res.statusCode === 429) rateLimitedTotal += 1;
       logger.info('http_request', {
         method: req.method,
         path: req.originalUrl,
@@ -98,6 +133,54 @@ export function createApiApp() {
       });
     });
     next();
+  });
+
+  app.get('/api/v1/metrics', (req: AuthRequest, res) => {
+    const emailStatus = getEmailProviderStatus();
+    const uptimeSeconds = Math.floor(process.uptime());
+    const memoryRssBytes = process.memoryUsage().rss;
+    const format = String(req.query.format ?? '').toLowerCase();
+    const acceptsPrometheus =
+      format === 'prometheus' || String(req.headers.accept ?? '').includes('text/plain');
+
+    if (acceptsPrometheus) {
+      res.setHeader('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
+      res.send(
+        [
+          '# HELP forgecore_http_requests_total Total API requests handled',
+          '# TYPE forgecore_http_requests_total counter',
+          `forgecore_http_requests_total ${httpRequestsTotal}`,
+          '# HELP forgecore_http_errors_total Total API 5xx responses',
+          '# TYPE forgecore_http_errors_total counter',
+          `forgecore_http_errors_total ${httpErrorsTotal}`,
+          '# HELP forgecore_rate_limited_total Total API 429 rate-limited responses',
+          '# TYPE forgecore_rate_limited_total counter',
+          `forgecore_rate_limited_total ${rateLimitedTotal}`,
+          '# HELP forgecore_process_uptime_seconds Process uptime in seconds',
+          '# TYPE forgecore_process_uptime_seconds gauge',
+          `forgecore_process_uptime_seconds ${uptimeSeconds}`,
+          '# HELP forgecore_memory_rss_bytes Resident set memory bytes',
+          '# TYPE forgecore_memory_rss_bytes gauge',
+          `forgecore_memory_rss_bytes ${memoryRssBytes}`,
+        ].join('\n') + '\n',
+      );
+      return;
+    }
+
+    res.json({
+      service: 'forgecore-platform',
+      environment: config.NODE_ENV,
+      uptimeSeconds,
+      memoryRssBytes,
+      httpRequestsTotal,
+      httpErrorsTotal,
+      rateLimitedTotal,
+      emailConfigured: emailStatus.configured,
+      emailProvider: emailStatus.provider,
+      backgroundWorkerSweepEnabled: true,
+      correlation_id: req.correlationId,
+      timestamp: new Date().toISOString(),
+    });
   });
 
   app.get('/api/v1/health/live', (req: AuthRequest, res) => {

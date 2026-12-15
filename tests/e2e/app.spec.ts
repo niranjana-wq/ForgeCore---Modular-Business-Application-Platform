@@ -75,6 +75,11 @@ test.describe('ForgeCore Browser E2E, Responsive & Accessibility Journeys', () =
     const json = (await spec.json()) as { openapi: string };
     expect(json.openapi).toBe('3.1.0');
 
+    const metrics = await request.get(`${baseUrl}/api/v1/metrics`);
+    expect(metrics.status()).toBe(200);
+    const metricsJson = (await metrics.json()) as { backgroundWorkerSweepEnabled: boolean };
+    expect(metricsJson.backgroundWorkerSweepEnabled).toBe(true);
+
     const me = await request.get(`${baseUrl}/api/v1/me`);
     expect([401, 503]).toContain(me.status());
   });

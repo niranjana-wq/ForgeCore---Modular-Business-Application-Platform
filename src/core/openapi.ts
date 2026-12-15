@@ -39,6 +39,7 @@ export function buildOpenApiSpec(basePath = '/api/v1') {
       '/health/live': { get: { summary: 'Liveness probe', security: [] } },
       '/health/ready': { get: { summary: 'Readiness probe checking Supabase/DB connectivity', security: [] } },
       '/health/startup': { get: { summary: 'Startup probe', security: [] } },
+      '/metrics': { get: { summary: 'Operational telemetry counters (JSON or Prometheus text)', security: [] } },
       '/openapi.json': { get: { summary: 'OpenAPI 3.1 specification', security: [] } },
       '/auth/config': { get: { summary: 'Public Supabase client config', security: [] } },
       '/auth/register': { post: { summary: 'Register user account', security: [] } },

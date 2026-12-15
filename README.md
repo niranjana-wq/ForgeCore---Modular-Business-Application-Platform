@@ -51,6 +51,7 @@ Most small and mid-sized businesses rely on disconnected tools—paper registers
 - **Webhook Hardening:** SSRF endpoint validation (blocks loopback, link-local metadata IPs, private RFC1918 ranges, non-HTTP schemes) and HMAC-SHA256 payload signatures with dual-key secret rotation support.
 - **Encrypted Integration Vault:** Credentials encrypted at rest with AES-256-GCM (`FORGECORE_ENCRYPTION_KEY`).
 - **Immutable Audit Trail:** Append-only `audit_logs` protected at the PostgreSQL level by immutability triggers, correlation IDs (`X-Correlation-Id`), automated secret redaction, and CSV/JSON export.
+- **Health Probes & Telemetry:** Liveness (`/api/v1/health/live`), startup (`/api/v1/health/startup`), readiness (`/api/v1/health/ready`), and Prometheus/JSON metrics (`/api/v1/metrics`).
 - **OpenAPI 3.1 Contract:** Live specification served at `/api/v1/openapi.json`.
 
 ---
@@ -180,7 +181,7 @@ docker compose up --build
 3. **`docker-smoke`**: Builds the multi-stage production `Dockerfile` image and verifies `/api/v1/health/live` and `/api/v1/openapi.json`.
 
 ### Database Backup & Restore
-PowerShell operational scripts (`scripts/db-backup.ps1` and `scripts/db-restore.ps1`) wrap `pg_dump` / `pg_restore` for scheduled encrypted off-host backups and recovery drills.
+PostgreSQL backup and restore scripts (`scripts/db-backup.sh` / `scripts/db-restore.sh` for Linux/macOS and `scripts/db-backup.ps1` / `scripts/db-restore.ps1` for Windows) wrap `pg_dump` / `pg_restore` for scheduled encrypted off-host backups and recovery drills.
 
 ---
 

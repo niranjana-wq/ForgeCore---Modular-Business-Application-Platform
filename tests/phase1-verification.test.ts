@@ -16,8 +16,9 @@ import {
   dispatchOutboxForOrganization,
   enqueueOutboxEvent,
   processBackgroundJobsForOrganization,
+  sweepPendingOutbox,
 } from '../src/core/outbox.ts';
-import { verifyWebhookSignature } from '../src/core/security.ts';
+import { scrubMetadata, verifyWebhookSignature } from '../src/core/security.ts';
 import { setSupabaseAdminForTest } from '../src/lib/supabase-admin.ts';
 import { InMemorySupabase } from './helpers/mock-supabase.ts';
 
@@ -1373,5 +1374,262 @@ test('Email Delivery: unverified gmail.com EMAIL_FROM falls back to onboarding@r
     }
   }
 });
+
+test('Phase 1 Completion: domain RBAC (LeadFlow/HRFlow), duplicate org whitespace normalization, /metrics telemetry, SMTP secret redaction, and unified worker sweep', async () => {
+  const mockDb = new InMemorySupabase();
+  setSupabaseAdminForTest(mockDb.asSupabaseClient());
+  const srv = await startTestServer(createApiApp());
+  const savedSupabaseUrl = process.env.SUPABASE_URL;
+  const savedSupabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+  try {
+    const owner = mockDb.seedUserAndSignIn('phase1-owner@acme.test', 'Password123!', 'Owner');
+    await apiJson(srv.baseUrl, '/me', { token: owner.token });
+
+    // 1. Duplicate organization detection handles whitespace collapse + case differences
+    const leadOrgRes = await apiJson<{ organization: { id: number } }>(srv.baseUrl, '/organizations', {
+      method: 'POST',
+      token: owner.token,
+      body: { name: 'Northwind   HVAC', appProfile: 'leadflow' },
+    });
+    assert.equal(leadOrgRes.status, 201);
+    const leadOrgId = leadOrgRes.data.organization.id;
+
+    const dupWhitespace = await apiJson<{ error: { code: string } }>(srv.baseUrl, '/organizations', {
+      method: 'POST',
+      token: owner.token,
+      body: { name: 'northwind hvac', appProfile: 'leadflow' },
+    });
+    assert.equal(dupWhitespace.status, 409);
+    assert.equal(dupWhitespace.data.error.code, 'DUPLICATE_ORGANIZATION');
+
+    const hrOrgRes = await apiJson<{ organization: { id: number } }>(srv.baseUrl, '/organizations', {
+      method: 'POST',
+      token: owner.token,
+      body: { name: 'Northwind HR', appProfile: 'hrflow' },
+    });
+    assert.equal(hrOrgRes.status, 201);
+    const hrOrgId = hrOrgRes.data.organization.id;
+
+    // 2. LeadFlow RBAC: custom role with records.write ONLY cannot create leads (needs leads.create); operator can create leads but cannot assign (needs leads.assign)
+    const leadRolesRes = await apiJson<{
+      roles: { id: number; key: string }[];
+      permissions: { id: number; key: string }[];
+    }>(srv.baseUrl, '/tenants/roles', { token: owner.token, orgId: leadOrgId });
+    const leadPermByKey = new Map(leadRolesRes.data.permissions.map((p) => [p.key, p.id]));
+    const leadOperatorRoleId = leadRolesRes.data.roles.find((r) => r.key === 'operator')!.id;
+
+    const genericWriterRoleRes = await apiJson<{ role: { id: number } }>(srv.baseUrl, '/tenants/roles', {
+      method: 'POST',
+      token: owner.token,
+      orgId: leadOrgId,
+      body: {
+        name: 'Core Writer Only',
+        description: 'Can write core records without LeadFlow leads.create',
+        permissionIds: [leadPermByKey.get('records.read')!, leadPermByKey.get('records.write')!],
+      },
+    });
+    assert.equal(genericWriterRoleRes.status, 201);
+
+    await apiJson(srv.baseUrl, '/tenants/memberships', {
+      method: 'POST',
+      token: owner.token,
+      orgId: leadOrgId,
+      body: { email: 'corewriter@acme.test', displayName: 'CoreWriter', roleId: genericWriterRoleRes.data.role.id },
+    });
+    const coreWriter = mockDb.seedUserAndSignIn('corewriter@acme.test', 'Password123!', 'CoreWriter');
+    await apiJson(srv.baseUrl, '/me', { token: coreWriter.token });
+
+    const blockedLeadCreate = await apiJson<{ error: { code: string; message: string } }>(
+      srv.baseUrl,
+      '/tenants/records',
+      {
+        method: 'POST',
+        token: coreWriter.token,
+        orgId: leadOrgId,
+        body: { moduleKey: 'variation.leadflow', title: 'Blocked Lead', status: 'new', dataJson: {} },
+      },
+    );
+    assert.equal(blockedLeadCreate.status, 403);
+    assert.match(blockedLeadCreate.data.error.message, /leads\.create/);
+
+    await apiJson(srv.baseUrl, '/tenants/memberships', {
+      method: 'POST',
+      token: owner.token,
+      orgId: leadOrgId,
+      body: { email: 'salesop@acme.test', displayName: 'SalesOp', roleId: leadOperatorRoleId },
+    });
+    const salesOp = mockDb.seedUserAndSignIn('salesop@acme.test', 'Password123!', 'SalesOp');
+    await apiJson(srv.baseUrl, '/me', { token: salesOp.token });
+
+    // Operator can create unassigned lead (leads.create), but cannot assign (leads.assign)
+    const opLeadCreated = await apiJson<{ record: { id: number } }>(srv.baseUrl, '/tenants/records', {
+      method: 'POST',
+      token: salesOp.token,
+      orgId: leadOrgId,
+      body: { moduleKey: 'variation.leadflow', title: 'Unassigned Lead', status: 'new', dataJson: {} },
+    });
+    assert.equal(opLeadCreated.status, 201);
+
+    const opAssignBlocked = await apiJson<{ error: { code: string; message: string } }>(
+      srv.baseUrl,
+      `/tenants/records/${opLeadCreated.data.record.id}`,
+      {
+        method: 'PATCH',
+        token: salesOp.token,
+        orgId: leadOrgId,
+        body: { dataJson: { assigneeEmail: 'salesop@acme.test' } },
+      },
+    );
+    assert.equal(opAssignBlocked.status, 403);
+    assert.match(opAssignBlocked.data.error.message, /leads\.assign/);
+
+    // Owner (with leads.assign) assigns successfully
+    const ownerAssignOk = await apiJson<{ record: { id: number } }>(
+      srv.baseUrl,
+      `/tenants/records/${opLeadCreated.data.record.id}`,
+      {
+        method: 'PATCH',
+        token: owner.token,
+        orgId: leadOrgId,
+        body: { dataJson: { assigneeEmail: 'salesop@acme.test' } },
+      },
+    );
+    assert.equal(ownerAssignOk.status, 200);
+
+    // 3. HRFlow RBAC: viewer without employees.read is blocked from variation.hrflow; operator cannot approve leave (needs leave.approve)
+    const hrRolesRes = await apiJson<{ roles: { id: number; key: string }[] }>(
+      srv.baseUrl,
+      '/tenants/roles',
+      { token: owner.token, orgId: hrOrgId },
+    );
+    const hrViewerRoleId = hrRolesRes.data.roles.find((r) => r.key === 'viewer')!.id;
+    const hrOperatorRoleId = hrRolesRes.data.roles.find((r) => r.key === 'operator')!.id;
+
+    await apiJson(srv.baseUrl, '/tenants/memberships', {
+      method: 'POST',
+      token: owner.token,
+      orgId: hrOrgId,
+      body: { email: 'hrviewer@acme.test', displayName: 'HRViewer', roleId: hrViewerRoleId },
+    });
+    const hrViewer = mockDb.seedUserAndSignIn('hrviewer@acme.test', 'Password123!', 'HRViewer');
+    await apiJson(srv.baseUrl, '/me', { token: hrViewer.token });
+
+    const viewerBlockedHr = await apiJson<{ error: { message: string } }>(
+      srv.baseUrl,
+      '/tenants/records?moduleKey=variation.hrflow',
+      { token: hrViewer.token, orgId: hrOrgId },
+    );
+    assert.equal(viewerBlockedHr.status, 403);
+    assert.match(viewerBlockedHr.data.error.message, /employees\.read/);
+
+    const viewerUnfiltered = await apiJson<{ records: { moduleKey: string }[] }>(
+      srv.baseUrl,
+      '/tenants/records',
+      { token: hrViewer.token, orgId: hrOrgId },
+    );
+    assert.equal(viewerUnfiltered.status, 200);
+    assert.equal(viewerUnfiltered.data.records.some((r) => r.moduleKey === 'variation.hrflow'), false);
+
+    await apiJson(srv.baseUrl, '/tenants/memberships', {
+      method: 'POST',
+      token: owner.token,
+      orgId: hrOrgId,
+      body: { email: 'hrop@acme.test', displayName: 'HROp', roleId: hrOperatorRoleId },
+    });
+    const hrOp = mockDb.seedUserAndSignIn('hrop@acme.test', 'Password123!', 'HROp');
+    await apiJson(srv.baseUrl, '/me', { token: hrOp.token });
+
+    const hrLeaveSubmit = await apiJson<{ record: { id: number } }>(srv.baseUrl, '/tenants/records', {
+      method: 'POST',
+      token: hrOp.token,
+      orgId: hrOrgId,
+      body: { moduleKey: 'variation.hrflow', title: 'PTO Request', status: 'submitted', dataJson: {} },
+    });
+    assert.equal(hrLeaveSubmit.status, 201);
+
+    const hrApproveBlocked = await apiJson<{ error: { message: string } }>(
+      srv.baseUrl,
+      `/tenants/records/${hrLeaveSubmit.data.record.id}`,
+      {
+        method: 'PATCH',
+        token: hrOp.token,
+        orgId: hrOrgId,
+        body: { status: 'approved' },
+      },
+    );
+    assert.equal(hrApproveBlocked.status, 403);
+    assert.match(hrApproveBlocked.data.error.message, /leave\.approve/);
+
+    const hrApproveOwner = await apiJson<{ record: { status: string } }>(
+      srv.baseUrl,
+      `/tenants/records/${hrLeaveSubmit.data.record.id}`,
+      {
+        method: 'PATCH',
+        token: owner.token,
+        orgId: hrOrgId,
+        body: { status: 'approved' },
+      },
+    );
+    assert.equal(hrApproveOwner.status, 200);
+    assert.equal(hrApproveOwner.data.record.status, 'approved');
+
+    // 4. Observability /api/v1/metrics (JSON + Prometheus) & SMTP secret redaction
+    const metricsJson = await apiJson<{
+      httpRequestsTotal: number;
+      emailProvider: string;
+      backgroundWorkerSweepEnabled: boolean;
+    }>(srv.baseUrl, '/metrics');
+    assert.equal(metricsJson.status, 200);
+    assert.ok(metricsJson.data.httpRequestsTotal >= 1);
+    assert.equal(metricsJson.data.backgroundWorkerSweepEnabled, true);
+
+    const metricsProm = await fetch(`${srv.baseUrl}/api/v1/metrics?format=prometheus`);
+    assert.equal(metricsProm.status, 200);
+    assert.match(await metricsProm.text(), /forgecore_http_requests_total/);
+
+    const scrubbed = scrubMetadata({ smtp_pass: 'secret1', app_password: 'secret2', safe: 'ok' });
+    assert.equal(scrubbed.smtp_pass, '[REDACTED]');
+    assert.equal(scrubbed.app_password, '[REDACTED]');
+    assert.equal(scrubbed.safe, 'ok');
+
+    // 5. Unified sweepPendingOutbox() processes BOTH pending outbox events and queued background jobs
+    process.env.SUPABASE_URL = 'https://mock.supabase.co';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'mock-service-role-key-value';
+    const sweepEvt = await enqueueOutboxEvent({
+      organizationId: leadOrgId,
+      eventType: 'sweep.test',
+      correlationId: 'corr-sweep-1',
+      payload: { ok: true },
+    });
+    const sweepJob = {
+      id: 'job-sweep-1',
+      organization_id: leadOrgId,
+      job_type: 'audit.digest',
+      idempotency_key: 'sweep-digest-1',
+      correlation_id: 'corr-sweep-job',
+      payload_json: { recipient: 'ops@acme.test' },
+      status: 'queued',
+      attempts: 0,
+      max_attempts: 3,
+      scheduled_at: new Date(Date.now() - 1000).toISOString(),
+      created_at: new Date().toISOString(),
+    };
+    mockDb.tables.background_jobs.push(sweepJob);
+
+    await sweepPendingOutbox();
+    const updatedEvt = mockDb.tables.outbox_events.find((e) => e.id === sweepEvt.id)!;
+    assert.equal(updatedEvt.status, 'completed');
+    assert.equal(sweepJob.status, 'completed');
+  } finally {
+    if (savedSupabaseUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = savedSupabaseUrl;
+    if (savedSupabaseServiceKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = savedSupabaseServiceKey;
+    setSupabaseAdminForTest(null);
+    await srv.close();
+  }
+});
+
 
 

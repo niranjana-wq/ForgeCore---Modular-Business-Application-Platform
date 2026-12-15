@@ -242,7 +242,14 @@ export async function seedOrganizationDefaults(params: {
     );
 
     if (operatorRole) {
-      const operatorKeys = new Set(['records.read', 'records.write', 'audit.read', 'notifications.send']);
+      const operatorKeys = new Set([
+        'records.read',
+        'records.write',
+        'audit.read',
+        'notifications.send',
+        'leads.create',
+        'employees.read',
+      ]);
       const opPerms = permsList.filter((p) => operatorKeys.has(String(p.key)));
       if (opPerms.length > 0) {
         await supabase.from('role_permissions').insert(

@@ -606,7 +606,7 @@ apiRouter.post('/organizations', async (req: AuthRequest, res) => {
     const { data: nameMatches } = await supabase
       .from('organizations')
       .select('id, name, slug')
-      .ilike('name', escapeIlikePattern(rawName))
+      .ilike('name', escapeIlikePattern(rawName).replace(/\s+/g, '%'))
       .limit(20);
 
     const duplicateByName = (nameMatches ?? []).find(
@@ -645,7 +645,7 @@ apiRouter.post('/organizations', async (req: AuthRequest, res) => {
       }
     }
 
-    const slug = requestedSlug || `${baseSlug || 'org'}-${Date.now().toString(36)}`;
+    const slug = requestedSlug || `${baseSlug || 'org'}-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
 
     const { data: created, error } = await supabase
       .from('organizations')
@@ -729,7 +729,7 @@ tenantRouter.patch('/organization', requirePermission('orgs.manage'), async (req
       const { data: conflictRows } = await supabase
         .from('organizations')
         .select('id, name')
-        .ilike('name', escapeIlikePattern(name))
+        .ilike('name', escapeIlikePattern(name).replace(/\s+/g, '%'))
         .neq('id', orgId)
         .limit(20);
 
@@ -774,7 +774,19 @@ tenantRouter.patch('/organization', requirePermission('orgs.manage'), async (req
       .select()
       .single();
 
-    if (error) throw new Error('Update failed.');
+    if (error) {
+      if ((error as { code?: string }).code === '23505') {
+        sendApiError(
+          res,
+          409,
+          'DUPLICATE_ORGANIZATION',
+          `An organization named "${String(updates.name ?? name ?? '')}" already exists.`,
+          req.correlationId,
+        );
+        return;
+      }
+      throw new Error('Update failed.');
+    }
 
     await recordAuditEvent({
       organizationId: orgId,
@@ -2030,6 +2042,18 @@ tenantRouter.get('/records', requirePermission('records.read'), async (req: Auth
     const limitParam = Number(req.query.limit);
     const limit = Number.isInteger(limitParam) && limitParam > 0 ? Math.min(limitParam, 500) : 500;
 
+    const hasEmployeesRead = req.tenant!.permissions.includes('employees.read');
+    if (moduleKey === 'variation.hrflow' && !hasEmployeesRead) {
+      sendApiError(
+        res,
+        403,
+        'FORBIDDEN',
+        'Missing required permission "employees.read" to view HRFlow records.',
+        req.correlationId,
+      );
+      return;
+    }
+
     let query = supabase
       .from('tenant_records')
       .select('*')
@@ -2050,6 +2074,7 @@ tenantRouter.get('/records', requirePermission('records.read'), async (req: Auth
 
     let mapped = (rows ?? [])
       .filter((r) => !r.deleted_at)
+      .filter((r) => hasEmployeesRead || String(r.module_key) !== 'variation.hrflow')
       .map((r) => ({
         id: Number(r.id),
         organizationId: Number(r.organization_id),
@@ -2100,6 +2125,30 @@ tenantRouter.post('/records', requirePermission('records.write'), async (req: Au
 
     if (!title) {
       sendApiError(res, 400, 'VALIDATION_ERROR', 'Record title is required.', req.correlationId);
+      return;
+    }
+
+    const perms = req.tenant!.permissions;
+    const requestedAssignee =
+      typeof (dataJson as Record<string, unknown>).assigneeEmail === 'string'
+        ? String((dataJson as Record<string, unknown>).assigneeEmail).trim()
+        : '';
+    if (moduleKey === 'variation.leadflow') {
+      if (!perms.includes('leads.create')) {
+        sendApiError(res, 403, 'FORBIDDEN', 'Missing required permission "leads.create".', req.correlationId);
+        return;
+      }
+      if (requestedAssignee && !perms.includes('leads.assign')) {
+        sendApiError(res, 403, 'FORBIDDEN', 'Missing required permission "leads.assign".', req.correlationId);
+        return;
+      }
+    }
+    if (
+      moduleKey === 'variation.hrflow' &&
+      (status === 'approved' || status === 'rejected') &&
+      !perms.includes('leave.approve')
+    ) {
+      sendApiError(res, 403, 'FORBIDDEN', 'Missing required permission "leave.approve".', req.correlationId);
       return;
     }
 
@@ -2258,6 +2307,29 @@ tenantRouter.patch('/records/:recordId', requirePermission('records.write'), asy
       return;
     }
 
+    const perms = req.tenant!.permissions;
+    const prevData = (previous.data_json ?? {}) as Record<string, unknown>;
+    const nextData = hasDataJson ? (req.body.dataJson as Record<string, unknown>) : prevData;
+    const prevAssignee =
+      typeof prevData.assigneeEmail === 'string' ? prevData.assigneeEmail.trim().toLowerCase() : '';
+    const nextAssignee =
+      typeof nextData.assigneeEmail === 'string' ? nextData.assigneeEmail.trim().toLowerCase() : '';
+
+    if (previous.module_key === 'variation.leadflow' && nextAssignee !== prevAssignee && !perms.includes('leads.assign')) {
+      sendApiError(res, 403, 'FORBIDDEN', 'Missing required permission "leads.assign".', req.correlationId);
+      return;
+    }
+    if (
+      previous.module_key === 'variation.hrflow' &&
+      status &&
+      (status === 'approved' || status === 'rejected') &&
+      status !== previous.status &&
+      !perms.includes('leave.approve')
+    ) {
+      sendApiError(res, 403, 'FORBIDDEN', 'Missing required permission "leave.approve".', req.correlationId);
+      return;
+    }
+
     const { data: updated, error } = await supabase
       .from('tenant_records')
       .update(updates)
@@ -2267,11 +2339,6 @@ tenantRouter.patch('/records/:recordId', requirePermission('records.write'), asy
       .single();
 
     if (error || !updated) throw new Error('Record update failed.');
-
-    const prevData = (previous.data_json ?? {}) as Record<string, unknown>;
-    const nextData = (updated.data_json ?? {}) as Record<string, unknown>;
-    const prevAssignee = typeof prevData.assigneeEmail === 'string' ? prevData.assigneeEmail.trim().toLowerCase() : '';
-    const nextAssignee = typeof nextData.assigneeEmail === 'string' ? nextData.assigneeEmail.trim().toLowerCase() : '';
 
     if (nextAssignee && nextAssignee !== prevAssignee && nextAssignee.includes('@')) {
       void notifyWorkflowChange({
