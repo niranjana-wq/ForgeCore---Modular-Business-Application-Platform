@@ -13,11 +13,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check for tracked .env or hardcoded secrets
         run: |
-          if git ls-files | grep -E '^\.env$'; then
+          if git ls-files | grep -E '(^|/)\.env$'; then
             echo "ERROR: .env file must not be tracked in git"
             exit 1
           fi
-          if git grep -nE 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9|re_[A-Za-z0-9_]{20,}' -- ':!package-lock.json' ':!.github/workflows/ci.yml'; then
+          if git grep -nE '(^|[^A-Za-z0-9_])(eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9|re_[A-Za-z0-9_]{20,})' -- ':!package-lock.json' ':!.github/workflows/ci.yml'; then
             echo "ERROR: Potential hardcoded Supabase JWT or Resend API key detected"
             exit 1
           fi
