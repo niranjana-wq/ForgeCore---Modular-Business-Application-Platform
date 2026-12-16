@@ -85,10 +85,75 @@ export interface TenantRecord {
   moduleKey: string;
   title: string;
   status: string;
+  version?: number;
   dataJson: Record<string, unknown>;
   createdByUid: string;
+  deletedAt?: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface PairedDevice {
+  id: number;
+  organizationId: number;
+  userId: number;
+  deviceId: string;
+  deviceName: string;
+  platform: 'web' | 'mobile' | 'desktop';
+  status: 'pending' | 'paired' | 'revoked';
+  pairingExpiresAt: string | null;
+  capabilitiesJson: Record<string, unknown>;
+  lastSeenAt: string | null;
+  createdAt: string;
+}
+
+export interface SyncConflict {
+  id: number;
+  organizationId: number;
+  recordId: number;
+  deviceId: string;
+  baseVersion: number;
+  serverVersion: number;
+  clientPayloadJson: Record<string, unknown>;
+  serverPayloadJson: Record<string, unknown>;
+  status: 'open' | 'resolved_local' | 'resolved_server' | 'merged' | 'dismissed';
+  resolvedByUid: string | null;
+  resolvedAt: string | null;
+  createdAt: string;
+}
+
+export interface SyncMutation {
+  clientMutationId: string;
+  operation: 'create' | 'update' | 'delete';
+  recordId?: number;
+  moduleKey?: string;
+  title?: string;
+  status?: string;
+  dataJson?: Record<string, unknown>;
+  expectedVersion?: number;
+}
+
+export interface SyncPullResponse {
+  serverTime: string;
+  records: TenantRecord[];
+  modules: TenantModule[];
+  openConflictsCount: number;
+  pagination?: CursorPagination;
+  correlation_id: string;
+}
+
+export interface SyncPushResponse {
+  applied: {
+    clientMutationId: string;
+    operation: string;
+    record?: TenantRecord;
+    deletedId?: number;
+    replayed?: boolean;
+  }[];
+  conflicts: SyncConflict[];
+  errors: { clientMutationId: string; status: number; code: string; message: string }[];
+  serverTime: string;
+  correlation_id: string;
 }
 
 export interface AuditLogEntry {
@@ -476,7 +541,12 @@ export class ForgeCoreClient {
 
   updateRecord(
     id: number,
-    payload: { title?: string; status?: string; dataJson?: Record<string, unknown> },
+    payload: {
+      title?: string;
+      status?: string;
+      dataJson?: Record<string, unknown>;
+      expectedVersion?: number;
+    },
   ) {
     return this.request<{ record: TenantRecord }>(`/tenants/records/${id}`, {
       method: 'PATCH',
@@ -709,6 +779,85 @@ export class ForgeCoreClient {
   revokeApiKey(keyId: number) {
     return this.request<{ revoked: boolean; id: number }>(`/tenants/api-keys/${keyId}`, {
       method: 'DELETE',
+    });
+  }
+
+  getDevices(): Promise<{ devices: PairedDevice[] }> {
+    return this.request('/tenants/devices');
+  }
+
+  createDevicePairCode(payload: {
+    platform: 'web' | 'mobile' | 'desktop';
+    deviceName?: string;
+    capabilities?: Record<string, unknown>;
+  }): Promise<{ pairingCode: string; expiresAt: string; device: PairedDevice }> {
+    return this.request('/tenants/devices/pair-code', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  claimDevicePairCode(payload: {
+    pairingCode: string;
+    deviceId: string;
+    platform?: 'web' | 'mobile' | 'desktop';
+    deviceName?: string;
+    capabilities?: Record<string, unknown>;
+  }): Promise<{ device: PairedDevice }> {
+    return this.request('/tenants/devices/claim', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  heartbeatDevice(
+    deviceId: string,
+    capabilities?: Record<string, unknown>,
+  ): Promise<{ device: PairedDevice }> {
+    return this.request(`/tenants/devices/${encodeURIComponent(deviceId)}/heartbeat`, {
+      method: 'POST',
+      body: JSON.stringify({ capabilities }),
+    });
+  }
+
+  revokeDevice(deviceId: string): Promise<{ revoked: boolean; device: PairedDevice }> {
+    return this.request(`/tenants/devices/${encodeURIComponent(deviceId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  syncPull(opts?: { since?: string; cursor?: string; limit?: number }): Promise<SyncPullResponse> {
+    const params = new URLSearchParams();
+    if (opts?.since) params.set('since', opts.since);
+    if (opts?.cursor) params.set('cursor', opts.cursor);
+    if (opts?.limit) params.set('limit', String(opts.limit));
+    const qs = params.toString();
+    return this.request(`/tenants/sync/pull${qs ? `?${qs}` : ''}`);
+  }
+
+  syncPush(payload: { deviceId: string; mutations: SyncMutation[] }): Promise<SyncPushResponse> {
+    return this.request('/tenants/sync/push', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  getSyncConflicts(status: 'open' | 'all' = 'open'): Promise<{ conflicts: SyncConflict[] }> {
+    return this.request(`/tenants/sync/conflicts?status=${status}`);
+  }
+
+  resolveSyncConflict(
+    conflictId: number,
+    payload: {
+      resolution: 'local' | 'server' | 'merge';
+      mergedTitle?: string;
+      mergedStatus?: string;
+      mergedDataJson?: Record<string, unknown>;
+    },
+  ): Promise<{ conflict: SyncConflict; record: TenantRecord }> {
+    return this.request(`/tenants/sync/conflicts/${conflictId}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
     });
   }
 

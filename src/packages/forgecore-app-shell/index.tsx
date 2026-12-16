@@ -205,7 +205,33 @@ export const AppShell: React.FC<AppShellProps> = ({
           <div className="flex items-center gap-3 shrink-0">{primaryAction}</div>
         </header>
 
-        <main className="mx-auto w-full max-w-[1200px] flex-1 px-6 py-7">{children}</main>
+        <main className="mx-auto w-full max-w-[1200px] flex-1 px-4 py-5 pb-20 md:px-6 md:py-7 lg:pb-7">
+          {children}
+        </main>
+
+        {/* Mobile Bottom Quick Nav */}
+        <nav
+          aria-label="Mobile quick navigation"
+          className="fixed inset-x-0 bottom-0 z-30 flex h-14 items-center justify-around border-t border-[var(--fc-border)] bg-[var(--fc-surface)]/95 px-2 backdrop-blur-sm md:hidden"
+        >
+          {navItems.slice(0, 5).map((item) => {
+            const Icon = item.icon;
+            const isActive = item.id === activeNavId;
+            return (
+              <button
+                key={`mob-${item.id}`}
+                type="button"
+                onClick={() => onSelectNav(item.id)}
+                className={`flex min-w-0 flex-1 flex-col items-center justify-center gap-0.5 py-1 text-[10px] font-medium ${
+                  isActive ? 'text-[var(--fc-primary)]' : 'text-[var(--fc-muted)]'
+                }`}
+              >
+                <Icon className="h-4 w-4 shrink-0" />
+                <span className="max-w-full truncate px-1">{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
       </div>
     </div>
   );

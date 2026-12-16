@@ -10,6 +10,7 @@ export type UiTranslationKey =
   | 'nav.organizations'
   | 'nav.access'
   | 'nav.records'
+  | 'nav.sync'
   | 'nav.outbox'
   | 'nav.security'
   | 'nav.account'
@@ -24,6 +25,7 @@ const UI_TRANSLATIONS: Record<SupportedLocale, Record<UiTranslationKey, string>>
     'nav.organizations': 'Organizations',
     'nav.access': 'Roles & Permissions',
     'nav.records': 'Variations & Records',
+    'nav.sync': 'Sync & Devices',
     'nav.outbox': 'Outbox & Adapters',
     'nav.security': 'Audit & Security',
     'nav.account': 'Account Settings',
@@ -37,6 +39,7 @@ const UI_TRANSLATIONS: Record<SupportedLocale, Record<UiTranslationKey, string>>
     'nav.organizations': 'நிறுவனங்கள்',
     'nav.access': 'பங்குகள் & அனுமதிகள்',
     'nav.records': 'மாறுபாடுகள் & பதிவுகள்',
+    'nav.sync': 'ஒத்திசைவு & சாதனங்கள்',
     'nav.outbox': 'அவுட்பாக்ஸ் & இணைப்புகள்',
     'nav.security': 'தணிக்கை & பாதுகாப்பு',
     'nav.account': 'கணக்கு அமைப்புகள்',

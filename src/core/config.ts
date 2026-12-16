@@ -36,6 +36,7 @@ const EnvSchema = z.object({
   RATE_LIMIT_STORE: z.enum(['auto', 'memory', 'database']).default('auto'),
   OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: z.string().default(''),
   OTEL_SERVICE_NAME: z.string().default('forgecore-platform'),
+  GEMINI_API_KEY: z.string().default(''),
 });
 
 export type ForgeCoreConfig = z.infer<typeof EnvSchema> & {

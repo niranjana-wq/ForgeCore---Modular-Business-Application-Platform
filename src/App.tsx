@@ -9,6 +9,7 @@ import {
   LayoutDashboard,
   RefreshCw,
   ShieldCheck,
+  Smartphone,
   UserCog,
 } from 'lucide-react';
 import {
@@ -25,6 +26,16 @@ import {
   type SupportedLocale,
   type UiTranslationKey,
 } from './lib/i18n.ts';
+import {
+  getOrCreateLocalDeviceId,
+  listOfflineMutations,
+  loadTenantSnapshot,
+  queueOfflineMutation,
+  removeOfflineMutation,
+  saveTenantSnapshot,
+  type QueuedOfflineMutation,
+} from './lib/offline-store.ts';
+import { usePwaStatus } from './lib/pwa.ts';
 import type { TenantQuotas, VariationFieldSpec } from './apps/variations/registry.ts';
 import {
   forgeCoreClient,
@@ -38,9 +49,11 @@ import {
   type NotificationPreferenceEntry,
   type OrganizationMember,
   type OutboxEventEntry,
+  type PairedDevice,
   type PermissionDefinition,
   type RoleDefinition,
   type SecurityCheckResult,
+  type SyncConflict,
   type TenantApiKey,
   type TenantModule,
   type TenantRecord,
@@ -48,6 +61,7 @@ import {
 import { Button, ErrorBanner, LoadingRows, NoticeBanner } from './packages/forgecore-ui/index.tsx';
 import { AppShell, type ShellNavItem } from './packages/forgecore-app-shell/index.tsx';
 import { NotificationsInboxModal } from './components/NotificationsInboxModal.tsx';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAStatusControls.tsx';
 import { AuthLandingView } from './views/AuthLandingView.tsx';
 import { OverviewView } from './views/OverviewView.tsx';
 import { OrganizationsView } from './views/OrganizationsView.tsx';
@@ -56,14 +70,16 @@ import { RecordsVariationView } from './views/RecordsVariationView.tsx';
 import { OutboxIntegrationsView } from './views/OutboxIntegrationsView.tsx';
 import { AuditSecurityView } from './views/AuditSecurityView.tsx';
 import { AccountSettingsView } from './views/AccountSettingsView.tsx';
+import { SyncDevicesView } from './views/SyncDevicesView.tsx';
 
-type NavId = 'overview' | 'organizations' | 'access' | 'records' | 'outbox' | 'security' | 'account';
+type NavId = 'overview' | 'organizations' | 'access' | 'records' | 'sync' | 'outbox' | 'security' | 'account';
 
 const NAV_BASE: { id: NavId; labelKey: UiTranslationKey; icon: ShellNavItem['icon'] }[] = [
   { id: 'overview', labelKey: 'nav.overview', icon: LayoutDashboard },
   { id: 'organizations', labelKey: 'nav.organizations', icon: Building2 },
   { id: 'access', labelKey: 'nav.access', icon: KeyRound },
   { id: 'records', labelKey: 'nav.records', icon: Layers },
+  { id: 'sync', labelKey: 'nav.sync', icon: Smartphone },
   { id: 'outbox', labelKey: 'nav.outbox', icon: Activity },
   { id: 'security', labelKey: 'nav.security', icon: ShieldCheck },
   { id: 'account', labelKey: 'nav.account', icon: UserCog },
@@ -137,6 +153,13 @@ export function App() {
   const [apiKeys, setApiKeys] = useState<TenantApiKey[]>([]);
   const [apiKeysMigrationRequired, setApiKeysMigrationRequired] = useState(false);
   const [securityResult, setSecurityResult] = useState<SecurityCheckResult | null>(null);
+  const [pairedDevices, setPairedDevices] = useState<PairedDevice[]>([]);
+  const [syncConflicts, setSyncConflicts] = useState<SyncConflict[]>([]);
+  const [queuedMutations, setQueuedMutations] = useState<QueuedOfflineMutation[]>([]);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+
+  const pwa = usePwaStatus();
+  const localDeviceId = useMemo(() => getOrCreateLocalDeviceId(), []);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -236,7 +259,7 @@ export function App() {
           forgeCoreClient.getRecords(),
         ]);
 
-        const [auditRes, outboxRes, jobsRes, notifRes, prefsRes, intRes, apiKeysRes] =
+        const [auditRes, outboxRes, jobsRes, notifRes, prefsRes, intRes, apiKeysRes, devicesRes, conflictsRes] =
           await Promise.all([
             forgeCoreClient.getAuditLogs().catch(() => ({ auditLogs: [] })),
             forgeCoreClient.getOutbox().catch(() => ({ events: [] })),
@@ -247,6 +270,8 @@ export function App() {
               .catch(() => ({ preferences: [], migrationRequired: false })),
             forgeCoreClient.getIntegrations().catch(() => ({ integrations: [] })),
             forgeCoreClient.getApiKeys().catch(() => ({ apiKeys: [], migrationRequired: false })),
+            forgeCoreClient.getDevices().catch(() => ({ devices: [] })),
+            forgeCoreClient.getSyncConflicts('open').catch(() => ({ conflicts: [] })),
           ]);
 
         setMembers(membersRes.memberships);
@@ -265,14 +290,95 @@ export function App() {
         setIntegrations(intRes.integrations);
         setApiKeys(apiKeysRes.apiKeys);
         setApiKeysMigrationRequired(apiKeysRes.migrationRequired);
+        setPairedDevices(devicesRes.devices);
+        setSyncConflicts(conflictsRes.conflicts);
+
+        const syncedAt = new Date().toISOString();
+        setLastSyncedAt(syncedAt);
+        await saveTenantSnapshot({
+          organizationId: orgId,
+          records: recordsRes.records,
+          modules: modulesRes.modules,
+          lastSyncedAt: syncedAt,
+        });
+        const pending = await listOfflineMutations(orgId);
+        setQueuedMutations(pending);
       } catch (err) {
-        handleApiError(err);
+        const snapshot = await loadTenantSnapshot(orgId);
+        const pending = await listOfflineMutations(orgId);
+        setQueuedMutations(pending);
+        if (snapshot && (pwa.isOffline || err instanceof TypeError)) {
+          setModules(snapshot.modules);
+          setRecords(snapshot.records);
+          setLastSyncedAt(snapshot.lastSyncedAt);
+          setNoticeState({
+            tone: 'info',
+            message: 'Loaded cached tenant records from offline IndexedDB storage.',
+          });
+        } else {
+          handleApiError(err);
+        }
       } finally {
         setLoadingTenant(false);
       }
     },
-    [handleApiError],
+    [handleApiError, pwa.isOffline],
   );
+
+  const handleSyncNow = useCallback(async () => {
+    if (!activeOrgId || pwa.isOffline) return;
+    setErrorState(null);
+    try {
+      const pending = await listOfflineMutations(activeOrgId);
+      if (pending.length > 0) {
+        const pushRes = await forgeCoreClient.syncPush({
+          deviceId: localDeviceId,
+          mutations: pending.map((m) => ({
+            clientMutationId: m.clientMutationId,
+            operation: m.operation,
+            recordId: m.recordId,
+            moduleKey: m.moduleKey,
+            title: m.title,
+            status: m.status,
+            dataJson: m.dataJson,
+            expectedVersion: m.expectedVersion,
+          })),
+        });
+        for (const item of pushRes.applied) {
+          await removeOfflineMutation(item.clientMutationId);
+        }
+        for (const conflict of pushRes.conflicts) {
+          const clientId = String(conflict.clientPayloadJson?.clientMutationId ?? '');
+          if (clientId) await removeOfflineMutation(clientId);
+        }
+        if (pushRes.conflicts.length > 0) {
+          setNoticeState({
+            tone: 'warning',
+            message: `${pushRes.conflicts.length} sync conflict(s) detected. Review and merge them in Sync & Devices.`,
+          });
+        } else if (pushRes.errors.length > 0) {
+          setNoticeState({
+            tone: 'warning',
+            message: `${pushRes.errors.length} queued change(s) failed validation during sync.`,
+          });
+        } else if (pushRes.applied.length > 0) {
+          setNoticeState({
+            tone: 'success',
+            message: `Synchronized ${pushRes.applied.length} offline mutation(s).`,
+          });
+        }
+      }
+      await loadTenantBundle(activeOrgId);
+    } catch (err) {
+      handleApiError(err);
+    }
+  }, [activeOrgId, handleApiError, loadTenantBundle, localDeviceId, pwa.isOffline]);
+
+  useEffect(() => {
+    if (!pwa.isOffline && activeOrgId && queuedMutations.length > 0) {
+      void handleSyncNow();
+    }
+  }, [pwa.isOffline, activeOrgId, queuedMutations.length, handleSyncNow]);
 
   const loadAuthenticatedContext = useCallback(
     async (preferredOrgId?: number) => {
@@ -556,11 +662,58 @@ export function App() {
     status: string;
     dataJson: Record<string, unknown>;
   }) => {
+    const queueOfflineCreate = async () => {
+      if (!activeOrgId) return;
+      const clientMutationId = `mut-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const tempId = -Date.now();
+      await queueOfflineMutation({
+        clientMutationId,
+        organizationId: activeOrgId,
+        operation: 'create',
+        moduleKey: payload.moduleKey,
+        title: payload.title,
+        status: payload.status,
+        dataJson: payload.dataJson,
+        createdAt: new Date().toISOString(),
+        localTempId: tempId,
+      });
+      const nowIso = new Date().toISOString();
+      setRecords((prev) => [
+        {
+          id: tempId,
+          organizationId: activeOrgId,
+          moduleKey: payload.moduleKey,
+          title: payload.title,
+          status: payload.status,
+          version: 1,
+          dataJson: payload.dataJson,
+          createdByUid: authUser?.id ?? 'offline',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+        ...prev,
+      ]);
+      setQueuedMutations(await listOfflineMutations(activeOrgId));
+      setNoticeState({
+        tone: 'info',
+        message: `Saved "${payload.title}" to offline IndexedDB queue. It will sync automatically when online.`,
+      });
+    };
+
+    if (pwa.isOffline) {
+      await queueOfflineCreate();
+      return;
+    }
+
     try {
       await forgeCoreClient.createRecord(payload);
       if (activeOrgId) await loadTenantBundle(activeOrgId);
     } catch (err) {
-      handleApiError(err);
+      if (err instanceof TypeError) {
+        await queueOfflineCreate();
+      } else {
+        handleApiError(err);
+      }
     }
   };
 
@@ -568,11 +721,57 @@ export function App() {
     id: number,
     payload: { title?: string; status?: string; dataJson?: Record<string, unknown> },
   ) => {
+    const existingRec = records.find((r) => r.id === id);
+    const expectedVersion = existingRec?.version;
+
+    const queueOfflineUpdate = async () => {
+      if (!activeOrgId) return;
+      const clientMutationId = `mut-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      await queueOfflineMutation({
+        clientMutationId,
+        organizationId: activeOrgId,
+        operation: 'update',
+        recordId: id,
+        title: payload.title,
+        status: payload.status,
+        dataJson: payload.dataJson,
+        expectedVersion,
+        createdAt: new Date().toISOString(),
+      });
+      setRecords((prev) =>
+        prev.map((r) =>
+          r.id === id
+            ? {
+                ...r,
+                title: payload.title ?? r.title,
+                status: payload.status ?? r.status,
+                dataJson: payload.dataJson ?? r.dataJson,
+                updatedAt: new Date().toISOString(),
+              }
+            : r,
+        ),
+      );
+      setQueuedMutations(await listOfflineMutations(activeOrgId));
+      setNoticeState({
+        tone: 'info',
+        message: `Queued update for record #${id} offline.`,
+      });
+    };
+
+    if (pwa.isOffline && id > 0) {
+      await queueOfflineUpdate();
+      return;
+    }
+
     try {
-      await forgeCoreClient.updateRecord(id, payload);
+      await forgeCoreClient.updateRecord(id, { ...payload, expectedVersion });
       if (activeOrgId) await loadTenantBundle(activeOrgId);
     } catch (err) {
-      handleApiError(err);
+      if (err instanceof TypeError && id > 0) {
+        await queueOfflineUpdate();
+      } else {
+        handleApiError(err);
+      }
     }
   };
 
@@ -581,8 +780,106 @@ export function App() {
   };
 
   const handleDeleteRecord = async (id: number) => {
+    const existingRec = records.find((r) => r.id === id);
+    const queueOfflineDelete = async () => {
+      if (!activeOrgId) return;
+      const clientMutationId = `mut-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      await queueOfflineMutation({
+        clientMutationId,
+        organizationId: activeOrgId,
+        operation: 'delete',
+        recordId: id,
+        expectedVersion: existingRec?.version,
+        createdAt: new Date().toISOString(),
+      });
+      setRecords((prev) => prev.filter((r) => r.id !== id));
+      setQueuedMutations(await listOfflineMutations(activeOrgId));
+      setNoticeState({
+        tone: 'info',
+        message: `Queued deletion of record #${id} offline.`,
+      });
+    };
+
+    if (pwa.isOffline && id > 0) {
+      await queueOfflineDelete();
+      return;
+    }
+
     try {
       await forgeCoreClient.deleteRecord(id);
+      if (activeOrgId) await loadTenantBundle(activeOrgId);
+    } catch (err) {
+      if (err instanceof TypeError && id > 0) {
+        await queueOfflineDelete();
+      } else {
+        handleApiError(err);
+      }
+    }
+  };
+
+  const handleDiscardQueuedMutation = async (clientMutationId: string) => {
+    await removeOfflineMutation(clientMutationId);
+    if (activeOrgId) {
+      setQueuedMutations(await listOfflineMutations(activeOrgId));
+    }
+  };
+
+  const handleResolveConflict = async (
+    conflictId: number,
+    payload: { resolution: 'local' | 'server' | 'merge'; mergedTitle?: string },
+  ) => {
+    try {
+      await forgeCoreClient.resolveSyncConflict(conflictId, payload);
+      if (activeOrgId) await loadTenantBundle(activeOrgId);
+      setNoticeState({ tone: 'success', message: `Conflict #${conflictId} resolved (${payload.resolution}).` });
+    } catch (err) {
+      handleApiError(err);
+    }
+  };
+
+  const handleCreatePairCode = async (payload: {
+    platform: 'web' | 'mobile' | 'desktop';
+    deviceName: string;
+  }) => {
+    try {
+      const res = await forgeCoreClient.createDevicePairCode(payload);
+      if (activeOrgId) await loadTenantBundle(activeOrgId);
+      return { pairingCode: res.pairingCode, expiresAt: res.expiresAt };
+    } catch (err) {
+      handleApiError(err);
+      return null;
+    }
+  };
+
+  const handleClaimPairCode = async (payload: {
+    pairingCode: string;
+    deviceId: string;
+    platform: 'web' | 'mobile' | 'desktop';
+    deviceName: string;
+  }) => {
+    try {
+      await forgeCoreClient.claimDevicePairCode(payload);
+      if (activeOrgId) await loadTenantBundle(activeOrgId);
+      setNoticeState({ tone: 'success', message: `Device "${payload.deviceName}" paired successfully.` });
+      return true;
+    } catch (err) {
+      handleApiError(err);
+      return false;
+    }
+  };
+
+  const handleHeartbeatDevice = async (deviceId: string) => {
+    try {
+      await forgeCoreClient.heartbeatDevice(deviceId);
+      if (activeOrgId) await loadTenantBundle(activeOrgId);
+    } catch (err) {
+      handleApiError(err);
+    }
+  };
+
+  const handleRevokeDevice = async (deviceId: string) => {
+    try {
+      await forgeCoreClient.revokeDevice(deviceId);
       if (activeOrgId) await loadTenantBundle(activeOrgId);
     } catch (err) {
       handleApiError(err);
@@ -870,6 +1167,21 @@ export function App() {
       }}
       primaryAction={
         <div className="flex items-center gap-2">
+          <OfflineIndicator
+            isOffline={pwa.isOffline}
+            queuedCount={queuedMutations.length}
+            conflictsCount={syncConflicts.length}
+            onClick={() => setActiveNav('sync')}
+          />
+          <PWAInstallButton
+            canInstall={pwa.canInstall}
+            isInstalled={pwa.isInstalled}
+            needRefresh={pwa.needRefresh}
+            onInstall={() => {
+              void pwa.installApp();
+            }}
+            onApplyUpdate={pwa.applyUpdate}
+          />
           <select
             aria-label={t(locale, 'shell.language')}
             value={locale}
@@ -889,7 +1201,7 @@ export function App() {
             aria-label="Open notifications inbox"
           >
             <Bell className="h-3.5 w-3.5" />
-            <span>{t(locale, 'shell.inbox')}</span>
+            <span className="hidden sm:inline">{t(locale, 'shell.inbox')}</span>
             {notifications.length > 0 && (
               <span className="font-mono text-[11px] text-[var(--fc-muted)] tabular-nums">
                 ({notifications.length})
@@ -903,7 +1215,7 @@ export function App() {
             onClick={() => (activeOrgId ? loadTenantBundle(activeOrgId) : loadAuthenticatedContext())}
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loadingTenant ? 'animate-spin' : ''}`} />
-            {t(locale, 'shell.refresh')}
+            <span className="hidden sm:inline">{t(locale, 'shell.refresh')}</span>
           </Button>
         </div>
       }
@@ -998,6 +1310,22 @@ export function App() {
             onUpdateRecord={handleUpdateRecord}
             onUpdateRecordStatus={handleUpdateRecordStatus}
             onDeleteRecord={handleDeleteRecord}
+          />
+        ) : activeNav === 'sync' ? (
+          <SyncDevicesView
+            isOffline={pwa.isOffline}
+            localDeviceId={localDeviceId}
+            lastSyncedAt={lastSyncedAt}
+            queuedMutations={queuedMutations}
+            conflicts={syncConflicts}
+            devices={pairedDevices}
+            onSyncNow={handleSyncNow}
+            onDiscardQueuedMutation={handleDiscardQueuedMutation}
+            onResolveConflict={handleResolveConflict}
+            onCreatePairCode={handleCreatePairCode}
+            onClaimPairCode={handleClaimPairCode}
+            onHeartbeatDevice={handleHeartbeatDevice}
+            onRevokeDevice={handleRevokeDevice}
           />
         ) : activeNav === 'outbox' ? (
           <OutboxIntegrationsView

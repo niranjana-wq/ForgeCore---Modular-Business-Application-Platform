@@ -140,8 +140,35 @@ export function buildOpenApiSpec(basePath = '/api/v1') {
         post: { summary: 'Create variation record (supports Idempotency-Key & assignment notifications)' },
       },
       '/tenants/records/{recordId}': {
-        patch: { summary: 'Update variation record and trigger assignment/workflow notifications' },
+        patch: { summary: 'Update variation record (supports expectedVersion optimistic concurrency)' },
         delete: { summary: 'Delete variation record' },
+      },
+      '/tenants/devices': {
+        get: { summary: 'List paired and pending devices for active organization' },
+      },
+      '/tenants/devices/pair-code': {
+        post: { summary: 'Generate short-lived pairing code for mobile, desktop, or web companion' },
+      },
+      '/tenants/devices/claim': {
+        post: { summary: 'Claim pairing code and bind physical deviceId to organization' },
+      },
+      '/tenants/devices/{deviceId}/heartbeat': {
+        post: { summary: 'Update paired device last_seen_at and declared capabilities' },
+      },
+      '/tenants/devices/{deviceId}': {
+        delete: { summary: 'Revoke a paired device from offline sync and routing' },
+      },
+      '/tenants/sync/pull': {
+        get: { summary: 'Pull delta tenant records and module schemas since ISO timestamp or cursor' },
+      },
+      '/tenants/sync/push': {
+        post: { summary: 'Push queued offline mutations with idempotency and conflict detection' },
+      },
+      '/tenants/sync/conflicts': {
+        get: { summary: 'List optimistic concurrency sync conflicts' },
+      },
+      '/tenants/sync/conflicts/{conflictId}/resolve': {
+        post: { summary: 'Resolve sync conflict via local, server, or merge strategy' },
       },
       '/tenants/outbox': { get: { summary: 'List transactional outbox events' } },
       '/tenants/outbox/dispatch': { post: { summary: 'Dispatch pending outbox events' } },

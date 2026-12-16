@@ -40,6 +40,9 @@ export class InMemorySupabase {
     revoked_sessions: [],
     worker_nodes: [],
     rate_limit_buckets: [],
+    paired_devices: [],
+    sync_conflicts: [],
+    ai_review_items: [],
   };
 
   private sequences: Record<string, number> = {};
@@ -69,6 +72,7 @@ export class InMemorySupabase {
       out.updated_at = out.updated_at ?? now;
       out.deleted_at = out.deleted_at ?? null;
       out.data_json = out.data_json ?? {};
+      out.version = out.version ?? 1;
     }
     if (table === 'tenant_modules') {
       out.updated_at = out.updated_at ?? now;
@@ -349,7 +353,16 @@ export class InMemorySupabase {
         if (!row) {
           throw new Error('RECORD_NOT_FOUND');
         }
+        const expectedVersion =
+          params.p_expected_version !== undefined && params.p_expected_version !== null
+            ? Number(params.p_expected_version)
+            : null;
+        const currentVersion = Number(row.version ?? 1);
+        if (expectedVersion !== null && currentVersion !== expectedVersion) {
+          throw new Error(`VERSION_CONFLICT:${currentVersion}`);
+        }
         row.updated_at = new Date().toISOString();
+        row.version = currentVersion + 1;
         if (title !== null) row.title = title;
         if (status !== null) row.status = status;
         if (hasDataJson) row.data_json = dataJson;
@@ -1259,6 +1272,7 @@ class MockQueryBuilder {
       out.updated_at = out.updated_at ?? now;
       out.deleted_at = out.deleted_at ?? null;
       out.data_json = out.data_json ?? {};
+      out.version = out.version ?? 1;
     }
     if (this.table === 'tenant_modules') {
       out.updated_at = out.updated_at ?? now;

@@ -36,6 +36,7 @@ import { mergeVariationCatalog, resolveTenantQuotas } from '../apps/variations/r
 import { collectOperationalMetrics, getActiveTraceContext } from './telemetry.ts';
 import { canTransitionLeadStage, type LeadStage } from '../../apps/leadflow/src/index.ts';
 import { canTransitionLeaveStatus, type LeaveRequestStatus } from '../../apps/hrflow/src/index.ts';
+import { registerSyncAndDeviceRoutes } from './sync-devices.ts';
 
 function parseCursorId(rawCursor: unknown): number | null | 'INVALID' {
   if (rawCursor === undefined || rawCursor === null) return null;
@@ -2115,6 +2116,7 @@ tenantRouter.get('/records', requirePermission('records.read'), async (req: Auth
         moduleKey: String(r.module_key),
         title: String(r.title),
         status: String(r.status),
+        version: Number(r.version ?? 1),
         dataJson: (r.data_json ?? {}) as Record<string, unknown>,
         createdByUid: String(r.created_by_uid),
         createdAt: String(r.created_at),
@@ -2390,6 +2392,14 @@ tenantRouter.patch('/records/:recordId', requirePermission('records.write'), asy
       req.body?.dataJson !== null &&
       typeof req.body.dataJson === 'object' &&
       !Array.isArray(req.body.dataJson);
+    const expectedVersion =
+      req.body?.expectedVersion !== undefined && req.body?.expectedVersion !== null
+        ? Number(req.body.expectedVersion)
+        : null;
+    if (expectedVersion !== null && (!Number.isInteger(expectedVersion) || expectedVersion <= 0)) {
+      sendApiError(res, 400, 'VALIDATION_ERROR', 'expectedVersion must be a positive integer.', req.correlationId);
+      return;
+    }
 
     const { data: previous } = await supabase
       .from('tenant_records')
@@ -2593,11 +2603,22 @@ tenantRouter.patch('/records/:recordId', requirePermission('records.write'), asy
         fields_updated: hasDataJson,
         ...(traceEnvelope ? { trace_id: traceEnvelope.traceId, traceparent: traceEnvelope.traceparent } : {}),
       },
+      p_expected_version: expectedVersion,
     });
 
     if (error) {
       if (/RECORD_NOT_FOUND/i.test(error.message)) {
         sendApiError(res, 404, 'NOT_FOUND', 'Record not found in active organization.', req.correlationId);
+        return;
+      }
+      if (/VERSION_CONFLICT/i.test(error.message)) {
+        sendApiError(
+          res,
+          409,
+          'VERSION_CONFLICT',
+          'Record was modified on the server by another device. Refresh and resolve the conflict.',
+          req.correlationId,
+        );
         return;
       }
       throw new Error(error.message || 'Record update failed.');
@@ -4208,5 +4229,7 @@ tenantRouter.delete('/api-keys/:keyId', requirePermission('orgs.manage'), async 
     sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to revoke tenant API key.', req.correlationId);
   }
 });
+
+registerSyncAndDeviceRoutes(tenantRouter);
 
 apiRouter.use('/tenants', tenantRouter);

@@ -385,6 +385,49 @@ test('Live PostgreSQL: migrations up/down, RLS cross-tenant isolation, and audit
     assert.equal(rl2.rows[0].res.allowed, true);
     assert.equal(rl3.rows[0].res.allowed, false);
 
+    // Verify M2 migration 013: paired_devices & sync_conflicts locked down + tx_update_tenant_record optimistic concurrency
+    for (const m2Tbl of ['paired_devices', 'sync_conflicts']) {
+      await client.query('begin');
+      await client.query('set local role authenticated');
+      await assert.rejects(
+        () => client.query(`select * from public.${m2Tbl} limit 1`),
+        /permission denied/i,
+        `authenticated user must not read ${m2Tbl}`,
+      );
+      await client.query('rollback');
+    }
+
+    const versionedRecRes = await client.query<{ rec: { id: number; version: number } }>(
+      `select row_to_json(public.tx_create_tenant_record(
+         $1, 'core.records', 'M2 Versioned', 'open', '{}'::jsonb,
+         'uid-a', null, 'tx@live.test', 'corr-m2-1', 'live-m2-evt-1', '[]'::jsonb, '{}'::jsonb
+       )) as rec`,
+      [orgA],
+    );
+    const vRecId = Number(versionedRecRes.rows[0].rec.id);
+    assert.equal(Number(versionedRecRes.rows[0].rec.version), 1);
+
+    const updatedRecRes = await client.query<{ rec: { version: number } }>(
+      `select row_to_json(public.tx_update_tenant_record(
+         $1, $2, 'M2 Versioned v2', null, false, '{}'::jsonb,
+         null, 'tx@live.test', 'corr-m2-2', '[]'::jsonb, '{}'::jsonb, 1
+       )) as rec`,
+      [orgA, vRecId],
+    );
+    assert.equal(Number(updatedRecRes.rows[0].rec.version), 2);
+
+    await assert.rejects(
+      () =>
+        client.query(
+          `select public.tx_update_tenant_record(
+             $1, $2, 'Stale Write', null, false, '{}'::jsonb,
+             null, 'tx@live.test', 'corr-m2-3', '[]'::jsonb, '{}'::jsonb, 1
+           )`,
+          [orgA, vRecId],
+        ),
+      /VERSION_CONFLICT:2/,
+    );
+
     // Test all down migrations in reverse order, then re-apply up migrations
     const downFiles = upFiles
       .slice()

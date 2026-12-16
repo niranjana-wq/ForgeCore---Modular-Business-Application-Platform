@@ -12,6 +12,8 @@ import { AppShell } from '../../src/packages/forgecore-app-shell/index.tsx';
 import { NotificationsInboxModal } from '../../src/components/NotificationsInboxModal.tsx';
 import { OrganizationsView } from '../../src/views/OrganizationsView.tsx';
 import { RecordsVariationView } from '../../src/views/RecordsVariationView.tsx';
+import { OfflineIndicator, PWAInstallButton } from '../../src/components/PWAStatusControls.tsx';
+import { SyncDevicesView } from '../../src/views/SyncDevicesView.tsx';
 import { formatLocalizedDate, formatLocalizedNumber, t } from '../../src/lib/i18n.ts';
 
 describe('ForgeCore UI Components & Localization', () => {
@@ -218,6 +220,92 @@ describe('ForgeCore UI Components & Localization', () => {
     );
     expect(screen.getByText('பணியிட நிறுவனம்')).toBeInTheDocument();
     expect(screen.getAllByText('மேலோட்டம்').length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('renders OfflineIndicator, PWAInstallButton, and SyncDevicesView conflict/pairing controls', async () => {
+    const onResolve = vi.fn().mockResolvedValue(undefined);
+    const onSyncNow = vi.fn().mockResolvedValue(undefined);
+    render(
+      <div>
+        <OfflineIndicator isOffline={false} queuedCount={2} conflictsCount={1} />
+        <PWAInstallButton
+          canInstall={true}
+          isInstalled={false}
+          needRefresh={false}
+          onInstall={() => undefined}
+          onApplyUpdate={() => undefined}
+        />
+        <SyncDevicesView
+          isOffline={false}
+          localDeviceId="dev-ui-1"
+          lastSyncedAt="2026-12-16T00:00:00Z"
+          queuedMutations={[
+            {
+              clientMutationId: 'mut-1',
+              organizationId: 1,
+              operation: 'create',
+              moduleKey: 'variation.leadflow',
+              title: 'Offline Field Lead',
+              status: 'new',
+              createdAt: '2026-12-16T00:00:00Z',
+            },
+          ]}
+          conflicts={[
+            {
+              id: 77,
+              organizationId: 1,
+              recordId: 12,
+              deviceId: 'dev-ui-1',
+              baseVersion: 1,
+              serverVersion: 2,
+              clientPayloadJson: { operation: 'update', title: 'Local Title', status: 'qualified' },
+              serverPayloadJson: { title: 'Server Title', status: 'qualified' },
+              status: 'open',
+              resolvedByUid: null,
+              resolvedAt: null,
+              createdAt: '2026-12-16T00:00:00Z',
+            },
+          ]}
+          devices={[
+            {
+              id: 5,
+              organizationId: 1,
+              userId: 1,
+              deviceId: 'dev-ui-1',
+              deviceName: 'Field Pixel',
+              platform: 'mobile',
+              status: 'paired',
+              pairingExpiresAt: null,
+              capabilitiesJson: {},
+              lastSeenAt: '2026-12-16T00:00:00Z',
+              createdAt: '2026-12-16T00:00:00Z',
+            },
+          ]}
+          onSyncNow={onSyncNow}
+          onDiscardQueuedMutation={async () => undefined}
+          onResolveConflict={onResolve}
+          onCreatePairCode={async () => ({ pairingCode: 'ABCD-2345', expiresAt: '2026-12-16T01:00:00Z' })}
+          onClaimPairCode={async () => true}
+          onHeartbeatDevice={async () => undefined}
+          onRevokeDevice={async () => undefined}
+        />
+      </div>,
+    );
+
+    expect(screen.getByRole('button', { name: 'Sync status: 1 Conflict' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Install ForgeCore App' })).toBeInTheDocument();
+    expect(screen.getByText(/Offline Field Lead/)).toBeInTheDocument();
+    expect(screen.getByText(/Local Title/)).toBeInTheDocument();
+    expect(screen.getByText(/Server Title/)).toBeInTheDocument();
+    expect(screen.getByText(/Field Pixel/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Sync Now' }));
+    await waitFor(() => expect(onSyncNow).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole('button', { name: /Merge & Save/i }));
+    await waitFor(() =>
+      expect(onResolve).toHaveBeenCalledWith(77, { resolution: 'merge', mergedTitle: 'Local Title' }),
+    );
   });
 });
 
