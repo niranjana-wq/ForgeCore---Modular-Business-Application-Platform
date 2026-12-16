@@ -202,6 +202,7 @@ PostgreSQL backup and restore scripts (`scripts/db-backup.sh` / `scripts/db-rest
 ---
 
 ## Documentation
+- [`docs/PRODUCTION_DEPLOYMENT.md`](./docs/PRODUCTION_DEPLOYMENT.md) — Production deployment runbook for Supabase, Gmail SMTP, Google Cloud Run, and Background Worker
 - [`docs/RELEASE_CHECKLIST.md`](./docs/RELEASE_CHECKLIST.md) — Phase 1 verified capabilities, external CI/DB requirements, and deferred Phase 2+ boundaries
 - [`docs/decisions/ADR-001-architecture.md`](./docs/decisions/ADR-001-architecture.md) — Modular Monolith architectural decision record
 - [`docs/decisions/ADR-002-typescript-supabase.md`](./docs/decisions/ADR-002-typescript-supabase.md) — TypeScript runtime & Supabase Auth/PostgREST dependency

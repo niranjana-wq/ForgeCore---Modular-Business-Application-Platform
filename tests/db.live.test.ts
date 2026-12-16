@@ -37,11 +37,24 @@ test('Live PostgreSQL: migrations up/down, RLS cross-tenant isolation, and audit
       .filter((f) => f.endsWith('.sql') && !f.endsWith('.down.sql'))
       .sort();
 
-    // Apply all up migrations (001 through 006)
+    // Apply all up migrations (001 through 011)
     for (const file of upFiles) {
       const sql = await fs.readFile(path.join(migrationsDir, file), 'utf8');
       await client.query(sql);
     }
+
+    // Replicate Supabase default table SELECT privileges on non-revoked public tables for authenticated role
+    // (Tables revoked in 006 and 007 intentionally remain ungranted to authenticated)
+    await client.query(`
+      grant usage on schema public to authenticated;
+      grant select on table
+        public.users,
+        public.organizations,
+        public.organization_memberships,
+        public.roles,
+        public.permissions
+      to authenticated;
+    `);
 
     // Seed two isolated organizations + records
     const orgARes = await client.query<{ id: number }>(
@@ -91,33 +104,30 @@ test('Live PostgreSQL: migrations up/down, RLS cross-tenant isolation, and audit
       grant usage, select on all sequences in schema public to forgecore_app_user;
     `);
 
-    // Verify RLS isolates tenant_records, audit_logs, outbox_events, and notification_records when app.organization_id = orgA
+    // Verify fail-closed RLS for unprivileged role without direct-client policies (006 + 007)
     await client.query('begin');
     await client.query('set local role forgecore_app_user');
     await client.query(`select set_config('app.organization_id', $1, true)`, [String(orgA)]);
     const scopedRows = await client.query<{ organization_id: number; title: string }>(
       'select organization_id, title from public.tenant_records',
     );
-    assert.ok(scopedRows.rows.every((r) => Number(r.organization_id) === orgA));
     assert.equal(
-      scopedRows.rows.some((r) => r.title === 'Org B Leave'),
-      false,
-      'RLS must block Org B records when app.organization_id is Org A',
+      scopedRows.rows.length,
+      0,
+      'RLS enabled without permissive forgecore_app_user policy must fail closed (0 rows)',
     );
 
     const scopedOutbox = await client.query<{ organization_id: number; event_id: string }>(
       'select organization_id, event_id from public.outbox_events',
     );
-    assert.ok(scopedOutbox.rows.every((r) => Number(r.organization_id) === orgA));
-    assert.equal(scopedOutbox.rows.some((r) => r.event_id === 'live-rls-evt-b'), false);
+    assert.equal(scopedOutbox.rows.length, 0);
 
     const scopedNotifs = await client.query<{ organization_id: number; subject: string }>(
       'select organization_id, subject from public.notification_records',
     );
-    assert.ok(scopedNotifs.rows.every((r) => Number(r.organization_id) === orgA));
-    assert.equal(scopedNotifs.rows.some((r) => r.subject === 'Org B Notice'), false);
+    assert.equal(scopedNotifs.rows.length, 0);
 
-    // Cross-tenant INSERT into Org B while scoped to Org A must be rejected by RLS WITH CHECK
+    // Cross-tenant INSERT into Org B while scoped to Org A must be rejected by RLS
     await assert.rejects(
       () =>
         client.query(
@@ -129,7 +139,7 @@ test('Live PostgreSQL: migrations up/down, RLS cross-tenant isolation, and audit
     );
     await client.query('commit');
 
-    // Verify direct authenticated viewer member cannot SELECT protected tables (migration 007)
+    // Verify direct authenticated viewer member cannot SELECT protected tables (migrations 006 & 007)
     // and only sees their own organization in public.organizations
     const viewerUid = '11111111-1111-4111-8111-111111111111';
     const viewerUserRes = await client.query<{ id: number }>(
@@ -176,6 +186,10 @@ test('Live PostgreSQL: migrations up/down, RLS cross-tenant isolation, and audit
       'tenant_records',
       'tenant_modules',
       'notification_records',
+      'outbox_events',
+      'integration_records',
+      'background_jobs',
+      'idempotency_keys',
     ];
     for (const tbl of lockedTables) {
       await client.query('begin');
@@ -201,7 +215,46 @@ test('Live PostgreSQL: migrations up/down, RLS cross-tenant isolation, and audit
     );
     await client.query('commit');
 
-    // Verify audit_logs immutability trigger blocks UPDATE and DELETE, and RLS scopes audit_logs
+    // Verify dual-org member is isolated by has_tenant_access() when app.organization_id is set
+    const multiUid = '22222222-2222-4222-8222-222222222222';
+    const multiUserRes = await client.query<{ id: number }>(
+      `insert into public.users (uid, email, display_name)
+       values ($1, 'multiorg@live.test', 'Dual Org Member')
+       on conflict (uid) do update set email = excluded.email
+       returning id`,
+      [multiUid],
+    );
+    const multiUserId = Number(multiUserRes.rows[0].id);
+    await client.query(
+      `insert into public.organization_memberships (organization_id, user_id, status)
+       values ($1, $3, 'active'), ($2, $3, 'active')
+       on conflict (organization_id, user_id) do update set status = 'active'`,
+      [orgA, orgB, multiUserId],
+    );
+
+    await client.query('begin');
+    await client.query('set local role authenticated');
+    await client.query(`select set_config('request.jwt.claim.sub', $1, true)`, [multiUid]);
+    const bothMemberships = await client.query<{ organization_id: number }>(
+      'select organization_id from public.organization_memberships order by organization_id asc',
+    );
+    assert.deepEqual(
+      bothMemberships.rows.map((r) => Number(r.organization_id)),
+      [orgA, orgB].sort((a, b) => a - b),
+      'dual-org member sees both memberships when app.organization_id is unset',
+    );
+    await client.query(`select set_config('app.organization_id', $1, true)`, [String(orgA)]);
+    const scopedMemberships = await client.query<{ organization_id: number }>(
+      'select organization_id from public.organization_memberships',
+    );
+    assert.deepEqual(
+      scopedMemberships.rows.map((r) => Number(r.organization_id)),
+      [orgA],
+      'has_tenant_access() must isolate dual-org member to app.organization_id = Org A',
+    );
+    await client.query('commit');
+
+    // Verify audit_logs immutability trigger blocks UPDATE and DELETE, and RLS fails closed for unprivileged role
     const auditInsA = await client.query<{ id: number }>(
       `insert into public.audit_logs (organization_id, actor_email, action, resource_type, resource_id, correlation_id)
        values ($1, 'sec-a@test.local', 'test.event.a', 'record', '1', 'corr-live-a')
@@ -219,8 +272,7 @@ test('Live PostgreSQL: migrations up/down, RLS cross-tenant isolation, and audit
     const scopedAudits = await client.query<{ organization_id: number; action: string }>(
       'select organization_id, action from public.audit_logs',
     );
-    assert.ok(scopedAudits.rows.every((r) => Number(r.organization_id) === orgA));
-    assert.equal(scopedAudits.rows.some((r) => r.action === 'test.event.b'), false);
+    assert.equal(scopedAudits.rows.length, 0);
     await client.query('commit');
 
     const auditId = Number(auditInsA.rows[0].id);

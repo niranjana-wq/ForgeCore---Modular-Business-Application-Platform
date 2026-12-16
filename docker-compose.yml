@@ -45,7 +45,7 @@ services:
 
   worker:
     build: .
-    command: ["npx", "tsx", "src/worker.ts"]
+    command: ["./node_modules/.bin/tsx", "src/worker.ts"]
     # .env must provide SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY
     env_file:
       - .env

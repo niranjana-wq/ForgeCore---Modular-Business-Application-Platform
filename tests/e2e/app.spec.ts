@@ -158,6 +158,8 @@ test.describe('ForgeCore Browser E2E, Responsive & Accessibility Journeys', () =
     });
     expect(leadOrgValue).not.toBe('');
     await orgSwitcher.selectOption(leadOrgValue);
+    const refreshButton = page.getByRole('button', { name: /refresh/i });
+    await expect(refreshButton).toBeEnabled();
 
     // Navigate to Variations & Records and create a LeadFlow lead
     await page.getByRole('button', { name: 'Variations & Records' }).click();
@@ -167,11 +169,13 @@ test.describe('ForgeCore Browser E2E, Responsive & Accessibility Journeys', () =
     await page.getByRole('button', { name: 'Create Lead' }).click();
 
     await expect(page.getByText('E2E Furnace Replacement').first()).toBeVisible();
+    await expect(refreshButton).toBeEnabled();
 
     // Advance stage from new -> qualified
     const statusSelect = page.locator('select[aria-label="Status for E2E Furnace Replacement"]');
     await statusSelect.selectOption('qualified');
     await expect(statusSelect).toHaveValue('qualified');
+    await expect(refreshButton).toBeEnabled();
 
     // Navigate to Audit & Security and verify audit entries rendered
     await page.getByRole('button', { name: 'Audit & Security' }).click();
