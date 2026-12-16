@@ -30,6 +30,7 @@ interface AppShellProps {
   userEmail: string;
   darkMode: boolean;
   onToggleDarkMode: () => void;
+  workspaceTenantLabel?: string;
   primaryAction?: React.ReactNode;
   onSignOut: () => void;
   children: React.ReactNode;
@@ -47,6 +48,7 @@ export const AppShell: React.FC<AppShellProps> = ({
   userEmail,
   darkMode,
   onToggleDarkMode,
+  workspaceTenantLabel = 'Workspace Tenant',
   primaryAction,
   onSignOut,
   children,
@@ -87,7 +89,7 @@ export const AppShell: React.FC<AppShellProps> = ({
               htmlFor="org-switcher"
               className="block px-1 text-[11px] font-medium text-[var(--fc-muted)]"
             >
-              Workspace Tenant
+              {workspaceTenantLabel}
             </label>
             <div className="relative mt-1 flex items-center">
               <select

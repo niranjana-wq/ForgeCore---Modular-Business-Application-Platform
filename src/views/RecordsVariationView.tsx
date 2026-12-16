@@ -1221,7 +1221,11 @@ export const RecordsVariationView: React.FC<RecordsVariationViewProps> = ({
             }
           />
         ) : showPipelineBoard && activeDescriptor ? (
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
+          <div
+            className={`grid grid-cols-1 gap-4 md:grid-cols-2 ${
+              activeDescriptor.statuses.length >= 5 ? 'xl:grid-cols-5' : 'xl:grid-cols-4'
+            }`}
+          >
             {activeDescriptor.statuses.map((stage) => {
               const stageRecords = filteredRecords.filter((r) => r.status === stage);
               return (

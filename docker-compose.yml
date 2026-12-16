@@ -1,3 +1,9 @@
+# Local development stack:
+# - postgres: local PostgreSQL 16 with migrations 001..011 auto-applied (for SQL/RLS/backup verification)
+# - mailpit: local SMTP trap at http://localhost:8025
+# - api & worker: require SUPABASE_URL, SUPABASE_ANON_KEY, and SUPABASE_SERVICE_ROLE_KEY in .env
+#   (from Supabase Cloud or a self-hosted Supabase GoTrue + PostgREST deployment). Plain PostgreSQL alone
+#   does not provide Supabase Auth or PostgREST.
 services:
   postgres:
     image: postgres:16-alpine
@@ -25,6 +31,7 @@ services:
 
   api:
     build: .
+    # .env must provide SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY (and encryption/webhook secrets)
     env_file:
       - .env
     environment:
@@ -39,6 +46,7 @@ services:
   worker:
     build: .
     command: ["npx", "tsx", "src/worker.ts"]
+    # .env must provide SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY
     env_file:
       - .env
     environment:

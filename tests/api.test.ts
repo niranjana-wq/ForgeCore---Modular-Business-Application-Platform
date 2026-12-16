@@ -134,6 +134,7 @@ test('Rate limiter middleware enforces 429 JSON responses and API key hashing is
   assert.match(generated.hash, /^[a-f0-9]{64}$/);
 
   const app = express();
+  app.set('trust proxy', 1);
   app.use(attachCorrelationId);
   app.get(
     '/limited',
@@ -143,9 +144,15 @@ test('Rate limiter middleware enforces 429 JSON responses and API key hashing is
 
   const srv = await startServer(app);
   try {
-    const r1 = await fetch(`${srv.baseUrl}/limited`);
-    const r2 = await fetch(`${srv.baseUrl}/limited`);
-    const r3 = await fetch(`${srv.baseUrl}/limited`);
+    const r1 = await fetch(`${srv.baseUrl}/limited`, {
+      headers: { 'X-Organization-Id': '101' },
+    });
+    const r2 = await fetch(`${srv.baseUrl}/limited`, {
+      headers: { 'X-Organization-Id': '202' },
+    });
+    const r3 = await fetch(`${srv.baseUrl}/limited`, {
+      headers: { 'X-Organization-Id': '303' },
+    });
     assert.equal(r1.status, 200);
     assert.equal(r2.status, 200);
     assert.equal(r3.status, 429);
@@ -153,8 +160,22 @@ test('Rate limiter middleware enforces 429 JSON responses and API key hashing is
     const body3 = (await r3.json()) as { error: { code: string } };
     assert.equal(body3.error.code, 'RATE_LIMITED');
 
+    // Spoofing a leftmost X-Forwarded-For value does not bypass the trusted rightmost hop
+    const spoofA = await fetch(`${srv.baseUrl}/limited`, {
+      headers: { 'X-Forwarded-For': '198.51.100.1, 203.0.113.1' },
+    });
+    const spoofB = await fetch(`${srv.baseUrl}/limited`, {
+      headers: { 'X-Forwarded-For': '198.51.100.2, 203.0.113.1' },
+    });
+    const spoofC = await fetch(`${srv.baseUrl}/limited`, {
+      headers: { 'X-Forwarded-For': '198.51.100.3, 203.0.113.1' },
+    });
+    assert.equal(spoofA.status, 200);
+    assert.equal(spoofB.status, 200);
+    assert.equal(spoofC.status, 429);
+
     // Evicts oldest bucket when unique client IPs exceed maxBuckets (3)
-    for (const ip of ['10.0.0.1', '10.0.0.2', '10.0.0.3']) {
+    for (const ip of ['203.0.113.2', '203.0.113.3']) {
       await fetch(`${srv.baseUrl}/limited`, { headers: { 'X-Forwarded-For': ip } });
     }
     const rEvicted = await fetch(`${srv.baseUrl}/limited`);

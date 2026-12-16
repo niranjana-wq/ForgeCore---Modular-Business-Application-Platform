@@ -19,11 +19,10 @@ import {
   resolveInternalUser,
   resolveTenantContext,
 } from './tenancy.ts';
-import { seedOrganizationDefaults } from './bootstrap.ts';
+import { createOrganizationTransaction } from './bootstrap.ts';
 import { recordAuditEvent } from './audit.ts';
 import {
   dispatchOutboxForOrganization,
-  enqueueOutboxEvent,
   processBackgroundJobsForOrganization,
   testIntegrationAdapter,
 } from './outbox.ts';
@@ -33,7 +32,36 @@ import {
   hashCredentialOrToken,
   validateWebhookEndpoint,
 } from './security.ts';
-import { resolveTenantQuotas } from '../apps/variations/registry.ts';
+import { mergeVariationCatalog, resolveTenantQuotas } from '../apps/variations/registry.ts';
+import { canTransitionLeadStage, type LeadStage } from '../../apps/leadflow/src/index.ts';
+import { canTransitionLeaveStatus, type LeaveRequestStatus } from '../../apps/hrflow/src/index.ts';
+
+async function getModuleAllowedStatuses(
+  supabase: ReturnType<typeof getSupabaseAdmin>,
+  orgId: number,
+  moduleKey: string,
+): Promise<{ statuses: string[]; hasCustomStages: boolean } | null> {
+  const { data: modRows } = await supabase
+    .from('tenant_modules')
+    .select('module_key, config_json')
+    .eq('organization_id', orgId);
+
+  const modules = (modRows ?? []).map((m) => ({
+    moduleKey: String(m.module_key),
+    configJson: (m.config_json ?? {}) as Record<string, unknown>,
+  }));
+  const catalog = mergeVariationCatalog(modules);
+  const spec = catalog.find((v) => v.moduleKey === moduleKey);
+  if (!spec) return null;
+
+  const modRow = modules.find((m) => m.moduleKey === moduleKey);
+  const customDesc =
+    modRow?.configJson?.customDescriptor && typeof modRow.configJson.customDescriptor === 'object'
+      ? (modRow.configJson.customDescriptor as Record<string, unknown>)
+      : null;
+  const hasCustomStages = Array.isArray(customDesc?.statuses) && customDesc.statuses.length >= 2;
+  return { statuses: spec.statuses, hasCustomStages };
+}
 
 function normalizeOrgName(name: string): string {
   return name.trim().replace(/\s+/g, ' ').toLowerCase();
@@ -187,16 +215,14 @@ async function isRemovingLastActiveOwner(
   return activeOwnerIds.size <= 1 && activeOwnerIds.has(targetMembershipId);
 }
 
-async function notifyWorkflowChange(params: {
+async function sendWorkflowNotifications(params: {
   supabase: ReturnType<typeof getSupabaseAdmin>;
   orgId: number;
   orgName: string;
   recipientEmail: string;
   subject: string;
   body: string;
-  eventType: string;
   correlationId: string;
-  payload: Record<string, unknown>;
 }) {
   const email = params.recipientEmail.trim().toLowerCase();
   if (!email || !email.includes('@')) return;
@@ -240,13 +266,6 @@ async function notifyWorkflowChange(params: {
       correlation_id: params.correlationId,
     });
   }
-
-  await enqueueOutboxEvent({
-    organizationId: params.orgId,
-    eventType: params.eventType,
-    correlationId: params.correlationId,
-    payload: { ...params.payload, recipient: email },
-  });
 }
 
 export const apiRouter = Router();
@@ -343,12 +362,12 @@ apiRouter.post('/auth/register', registerLimiter, async (req: AuthRequest, res) 
     sendApiError(res, 400, 'VALIDATION_ERROR', 'A valid email address is required.', req.correlationId);
     return;
   }
-  if (password.length < 6 || password.length > 128) {
+  if (password.length < 10 || password.length > 128) {
     sendApiError(
       res,
       400,
       'VALIDATION_ERROR',
-      'Password must be between 6 and 128 characters.',
+      'Password must be between 10 and 128 characters.',
       req.correlationId,
     );
     return;
@@ -356,30 +375,27 @@ apiRouter.post('/auth/register', registerLimiter, async (req: AuthRequest, res) 
 
   try {
     const supabase = getSupabaseAdmin();
-    const { data, error } = await supabase.auth.admin.createUser({
+    const { error } = await supabase.auth.admin.createUser({
       email,
       password,
-      email_confirm: true,
+      email_confirm: false,
       user_metadata: fullName ? { full_name: fullName } : undefined,
     });
 
-    if (error) {
-      if (/already/i.test(error.message)) {
-        sendApiError(
-          res,
-          409,
-          'ACCOUNT_EXISTS',
-          'An account with this email already exists. Try signing in — or if an earlier confirmation link expired, confirm or delete that user in Supabase Auth → Users.',
-          req.correlationId,
-        );
-        return;
-      }
+    if (error && !/already/i.test(error.message)) {
       sendApiError(res, 400, 'REGISTRATION_FAILED', error.message, req.correlationId);
       return;
     }
 
+    if (!error && typeof supabase.auth?.resend === 'function') {
+      await supabase.auth.resend({ type: 'signup', email }).catch(() => undefined);
+    }
+
     res.status(201).json({
-      created: Boolean(data.user),
+      created: true,
+      requiresEmailVerification: true,
+      message:
+        'If this email can be registered, a verification link has been sent. Please verify your email before signing in.',
       correlation_id: req.correlationId,
     });
   } catch (err) {
@@ -415,10 +431,20 @@ function resolveJwtExpiryIso(authHeader: string | undefined): string {
 
 apiRouter.post('/auth/logout', async (req: AuthRequest, res) => {
   if (!req.authTokenHash || !req.user) {
-    res.json({ revoked: false, correlation_id: req.correlationId });
+    res.json({ revoked: false, globalSignOut: false, correlation_id: req.correlationId });
     return;
   }
   const supabase = getSupabaseAdmin();
+  let globalSignOut = false;
+  if (req.authToken && typeof supabase.auth?.admin?.signOut === 'function') {
+    const { error: signOutError } = await supabase.auth.admin.signOut(req.authToken, 'global');
+    if (signOutError) {
+      console.error('Supabase admin global signOut failed:', signOutError.message);
+    } else {
+      globalSignOut = true;
+    }
+  }
+
   const { error } = await supabase
     .from('revoked_sessions')
     .upsert(
@@ -430,7 +456,18 @@ apiRouter.post('/auth/logout', async (req: AuthRequest, res) => {
       { onConflict: 'token_hash' },
     );
 
-  res.json({ revoked: !error, correlation_id: req.correlationId });
+  if (error) {
+    sendApiError(
+      res,
+      503,
+      'SESSION_REVOCATION_FAILED',
+      'Unable to persist session revocation.',
+      req.correlationId,
+    );
+    return;
+  }
+
+  res.json({ revoked: true, globalSignOut, correlation_id: req.correlationId });
 });
 
 // 1. Authenticated Identity & Multi-Org Membership Overview
@@ -647,19 +684,29 @@ apiRouter.post('/organizations', async (req: AuthRequest, res) => {
 
     const slug = requestedSlug || `${baseSlug || 'org'}-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
 
-    const { data: created, error } = await supabase
-      .from('organizations')
-      .insert({
-        name: rawName,
-        slug,
-        app_profile: appProfile,
-        settings_json: { isolation: 'shared-schema-org-scoped' },
-      })
-      .select()
+    const { data: userRow } = await supabase
+      .from('users')
+      .select('*')
+      .eq('id', req.internalUserId!)
       .single();
 
-    if (error) {
-      if (error.code === '23505') {
+    if (!userRow) throw new Error('Authenticated internal user record not found.');
+
+    let createdOrg: { organization: { id: number; name: string; slug: string; appProfile: string }; membershipId: number };
+    try {
+      createdOrg = await createOrganizationTransaction({
+        name: rawName,
+        slug,
+        appProfile,
+        settingsJson: { isolation: 'shared-schema-org-scoped' },
+        ownerUserId: Number(userRow.id),
+        ownerEmail: String(userRow.email),
+        ownerUid: String(userRow.uid),
+        correlationId: req.correlationId ?? crypto.randomUUID(),
+      });
+    } catch (txErr) {
+      const code = (txErr as { code?: string }).code;
+      if (code === '23505') {
         sendApiError(
           res,
           409,
@@ -669,32 +716,11 @@ apiRouter.post('/organizations', async (req: AuthRequest, res) => {
         );
         return;
       }
-      throw new Error('Insert failed.');
+      throw txErr;
     }
-    if (!created) throw new Error('Insert failed.');
-
-    const { data: userRow } = await supabase
-      .from('users')
-      .select('*')
-      .eq('id', req.internalUserId!)
-      .single();
-
-    await seedOrganizationDefaults({
-      orgId: Number(created.id),
-      ownerUserId: Number(userRow.id),
-      ownerEmail: String(userRow.email),
-      ownerUid: String(userRow.uid),
-      appProfile,
-      correlationId: req.correlationId ?? crypto.randomUUID(),
-    });
 
     res.status(201).json({
-      organization: {
-        id: Number(created.id),
-        name: String(created.name),
-        slug: String(created.slug),
-        appProfile: String(created.app_profile),
-      },
+      organization: createdOrg.organization,
       correlation_id: req.correlationId,
     });
   } catch (error) {
@@ -704,7 +730,7 @@ apiRouter.post('/organizations', async (req: AuthRequest, res) => {
 });
 
 // Tenant-Scoped Core Routes (/api/v1/tenants/*)
-const tenantRouter = Router();
+export const tenantRouter = Router();
 tenantRouter.use(resolveTenantContext);
 
 tenantRouter.get('/context', (req: AuthRequest, res) => {
@@ -873,88 +899,40 @@ tenantRouter.post('/memberships', requirePermission('members.manage'), async (re
       return;
     }
 
-    let { data: targetUser } = await supabase
-      .from('users')
-      .select('*')
-      .eq('email', email)
-      .maybeSingle();
-
-    if (!targetUser) {
-      const { data: newUser, error: uErr } = await supabase
-        .from('users')
-        .insert({
-          uid: `invited-${crypto.randomUUID()}`,
-          email,
-          display_name: displayName,
-        })
-        .select()
-        .single();
-      if (uErr || !newUser) throw new Error('User creation failed.');
-      targetUser = newUser;
-    }
-
-    const { data: existing } = await supabase
-      .from('organization_memberships')
-      .select('id')
-      .eq('organization_id', orgId)
-      .eq('user_id', targetUser.id)
-      .maybeSingle();
-
-    if (existing) {
-      sendApiError(res, 409, 'CONFLICT', 'User is already a member of this organization.', req.correlationId);
-      return;
-    }
-
     const quotas = await getOrgQuotas(supabase, orgId);
-    const { count: memberCount } = await supabase
-      .from('organization_memberships')
-      .select('id', { count: 'exact', head: true })
-      .eq('organization_id', orgId);
-
-    if ((memberCount ?? 0) >= quotas.maxMembers) {
-      sendApiError(
-        res,
-        403,
-        'QUOTA_EXCEEDED',
-        `Member quota reached (${memberCount}/${quotas.maxMembers}). Increase Max Members in Tenant Settings.`,
-        req.correlationId,
-      );
-      return;
-    }
-
-    const { data: created, error: mErr } = await supabase
-      .from('organization_memberships')
-      .insert({
-        organization_id: orgId,
-        user_id: targetUser.id,
-        status: 'invited',
-      })
-      .select()
-      .single();
-
-    if (mErr || !created) throw new Error('Membership creation failed.');
-
-    if (Number.isInteger(roleId) && roleId > 0) {
-      const { data: validRole } = await supabase
-        .from('roles')
-        .select('id')
-        .eq('id', roleId)
-        .eq('organization_id', orgId)
-        .maybeSingle();
-      if (validRole) {
-        await supabase.from('membership_roles').insert({
-          membership_id: created.id,
-          role_id: validRole.id,
-        });
-      }
-    }
-
-    await enqueueOutboxEvent({
-      organizationId: orgId,
-      eventType: 'member.invited',
-      correlationId: req.correlationId ?? 'req',
-      payload: { membership_id: created.id, email },
+    const { data: rpcResult, error: rpcErr } = await supabase.rpc('tx_invite_member', {
+      p_organization_id: orgId,
+      p_email: email,
+      p_display_name: displayName,
+      p_role_id: Number.isInteger(roleId) && roleId > 0 ? roleId : null,
+      p_max_members: quotas.maxMembers,
+      p_actor_user_id: req.internalUserId ?? null,
+      p_actor_email: req.user!.email,
+      p_correlation_id: req.correlationId ?? 'req',
+      p_event_id: crypto.randomUUID(),
     });
+
+    if (rpcErr) {
+      if (/ALREADY_MEMBER/i.test(rpcErr.message)) {
+        sendApiError(res, 409, 'CONFLICT', 'User is already a member of this organization.', req.correlationId);
+        return;
+      }
+      const quotaMatch = /QUOTA_EXCEEDED:(\d+)/i.exec(rpcErr.message);
+      if (quotaMatch) {
+        sendApiError(
+          res,
+          403,
+          'QUOTA_EXCEEDED',
+          `Member quota reached (${quotaMatch[1]}/${quotas.maxMembers}). Increase Max Members in Tenant Settings.`,
+          req.correlationId,
+        );
+        return;
+      }
+      throw new Error(rpcErr.message || 'Membership invite failed.');
+    }
+
+    const created = (rpcResult as { membership?: Record<string, unknown> } | null)?.membership;
+    if (!created) throw new Error('Membership creation failed.');
 
     const inviteEmailResult = await sendPlatformEmail({
       to: email,
@@ -975,21 +953,6 @@ tenantRouter.post('/memberships', requirePermission('members.manage'), async (re
       })
       .select()
       .single();
-
-    await recordAuditEvent({
-      organizationId: orgId,
-      actorUserId: req.internalUserId,
-      actorEmail: req.user!.email,
-      action: 'MEMBER_INVITED',
-      resourceType: 'organization_membership',
-      resourceId: String(created.id),
-      correlationId: req.correlationId ?? 'req',
-      metadata: {
-        invited_email: email,
-        email_status: inviteEmailResult.status,
-        email_detail: inviteEmailResult.detail,
-      },
-    });
 
     res.status(201).json({
       membership: created,
@@ -1330,10 +1293,14 @@ tenantRouter.get(
       .from('roles')
       .select('*')
       .eq('organization_id', orgId);
-    const { data: allPerms } = await supabase.from('permissions').select('*');
+    const { data: allPerms } = await supabase
+      .from('permissions')
+      .select('*')
+      .or(`organization_id.is.null,organization_id.eq.${orgId}`);
 
     const perms = (allPerms ?? []).map((p) => ({
       id: Number(p.id),
+      organizationId: p.organization_id != null ? Number(p.organization_id) : null,
       key: String(p.key),
       scope: String(p.scope),
       description: String(p.description),
@@ -1392,7 +1359,8 @@ tenantRouter.post('/roles', requirePermission('roles.manage'), async (req: AuthR
       const { data: validPerms } = await supabase
         .from('permissions')
         .select('id, key')
-        .in('id', permissionIds);
+        .in('id', permissionIds)
+        .or(`organization_id.is.null,organization_id.eq.${orgId}`);
       if (!validPerms || validPerms.length !== permissionIds.length) {
         sendApiError(res, 400, 'VALIDATION_ERROR', 'One or more permission IDs do not exist.', req.correlationId);
         return;
@@ -1509,7 +1477,8 @@ tenantRouter.put('/roles/:roleId', requirePermission('roles.manage'), async (req
       const { data: validPerms } = await supabase
         .from('permissions')
         .select('id, key')
-        .in('id', permissionIds);
+        .in('id', permissionIds)
+        .or(`organization_id.is.null,organization_id.eq.${orgId}`);
       if (!validPerms || validPerms.length !== permissionIds.length) {
         sendApiError(res, 400, 'VALIDATION_ERROR', 'One or more permission IDs do not exist.', req.correlationId);
         return;
@@ -1638,11 +1607,25 @@ tenantRouter.post('/permissions', requirePermission('roles.manage'), async (req:
       return;
     }
 
-    const { data: created } = await supabase
+    const { data: existingPerm } = await supabase
       .from('permissions')
-      .upsert({ key, scope, description }, { onConflict: 'key', ignoreDuplicates: true })
-      .select()
+      .select('*')
+      .eq('key', key)
+      .or(`organization_id.is.null,organization_id.eq.${orgId}`)
       .maybeSingle();
+
+    let created = existingPerm;
+    if (!created) {
+      const { data: insertedPerm, error: insertPermErr } = await supabase
+        .from('permissions')
+        .insert({ organization_id: orgId, key, scope, description })
+        .select()
+        .single();
+      if (insertPermErr && insertPermErr.code !== '23505') {
+        throw new Error(insertPermErr.message || 'Failed to insert permission.');
+      }
+      created = insertedPerm;
+    }
 
     await recordAuditEvent({
       organizationId: orgId,
@@ -1652,11 +1635,11 @@ tenantRouter.post('/permissions', requirePermission('roles.manage'), async (req:
       resourceType: 'permission',
       resourceId: key,
       correlationId: req.correlationId ?? 'req',
-      metadata: { scope },
+      metadata: { scope, organization_id: orgId },
     });
 
     res.status(201).json({
-      permission: created ?? { key, scope, description },
+      permission: created ?? { organization_id: orgId, key, scope, description },
       correlation_id: req.correlationId,
     });
   } catch (error) {
@@ -2043,12 +2026,23 @@ tenantRouter.get('/records', requirePermission('records.read'), async (req: Auth
     const limit = Number.isInteger(limitParam) && limitParam > 0 ? Math.min(limitParam, 500) : 500;
 
     const hasEmployeesRead = req.tenant!.permissions.includes('employees.read');
+    const hasLeadsRead = req.tenant!.permissions.includes('leads.read');
     if (moduleKey === 'variation.hrflow' && !hasEmployeesRead) {
       sendApiError(
         res,
         403,
         'FORBIDDEN',
         'Missing required permission "employees.read" to view HRFlow records.',
+        req.correlationId,
+      );
+      return;
+    }
+    if (moduleKey === 'variation.leadflow' && !hasLeadsRead) {
+      sendApiError(
+        res,
+        403,
+        'FORBIDDEN',
+        'Missing required permission "leads.read" to view LeadFlow records.',
         req.correlationId,
       );
       return;
@@ -2075,6 +2069,7 @@ tenantRouter.get('/records', requirePermission('records.read'), async (req: Auth
     let mapped = (rows ?? [])
       .filter((r) => !r.deleted_at)
       .filter((r) => hasEmployeesRead || String(r.module_key) !== 'variation.hrflow')
+      .filter((r) => hasLeadsRead || String(r.module_key) !== 'variation.leadflow')
       .map((r) => ({
         id: Number(r.id),
         organizationId: Number(r.organization_id),
@@ -2119,9 +2114,13 @@ tenantRouter.post('/records', requirePermission('records.write'), async (req: Au
     const status =
       typeof req.body?.status === 'string' && req.body.status.trim()
         ? req.body.status.trim()
-        : 'open';
+        : moduleKey === 'variation.leadflow'
+          ? 'new'
+          : moduleKey === 'variation.hrflow'
+            ? 'submitted'
+            : 'open';
     const dataJson =
-      req.body?.dataJson && typeof req.body.dataJson === 'object' ? req.body.dataJson : {};
+      req.body?.dataJson && typeof req.body.dataJson === 'object' ? (req.body.dataJson as Record<string, unknown>) : {};
 
     if (!title) {
       sendApiError(res, 400, 'VALIDATION_ERROR', 'Record title is required.', req.correlationId);
@@ -2130,9 +2129,7 @@ tenantRouter.post('/records', requirePermission('records.write'), async (req: Au
 
     const perms = req.tenant!.permissions;
     const requestedAssignee =
-      typeof (dataJson as Record<string, unknown>).assigneeEmail === 'string'
-        ? String((dataJson as Record<string, unknown>).assigneeEmail).trim()
-        : '';
+      typeof dataJson.assigneeEmail === 'string' ? String(dataJson.assigneeEmail).trim() : '';
     if (moduleKey === 'variation.leadflow') {
       if (!perms.includes('leads.create')) {
         sendApiError(res, 403, 'FORBIDDEN', 'Missing required permission "leads.create".', req.correlationId);
@@ -2142,13 +2139,51 @@ tenantRouter.post('/records', requirePermission('records.write'), async (req: Au
         sendApiError(res, 403, 'FORBIDDEN', 'Missing required permission "leads.assign".', req.correlationId);
         return;
       }
+      if (status === 'estimate_sent' && !perms.includes('leads.estimate')) {
+        sendApiError(res, 403, 'FORBIDDEN', 'Missing required permission "leads.estimate".', req.correlationId);
+        return;
+      }
+      if ((status === 'won' || status === 'lost') && !perms.includes('leads.close')) {
+        sendApiError(res, 403, 'FORBIDDEN', 'Missing required permission "leads.close".', req.correlationId);
+        return;
+      }
     }
-    if (
-      moduleKey === 'variation.hrflow' &&
-      (status === 'approved' || status === 'rejected') &&
-      !perms.includes('leave.approve')
-    ) {
-      sendApiError(res, 403, 'FORBIDDEN', 'Missing required permission "leave.approve".', req.correlationId);
+    if (moduleKey === 'variation.hrflow') {
+      const isAttendance = dataJson.recordKind === 'attendance' || dataJson.requestType === 'Attendance';
+      const isEmployee = dataJson.recordKind === 'employee';
+      if (isAttendance && !perms.includes('attendance.record')) {
+        sendApiError(res, 403, 'FORBIDDEN', 'Missing required permission "attendance.record".', req.correlationId);
+        return;
+      }
+      if (isEmployee && !perms.includes('employees.write')) {
+        sendApiError(res, 403, 'FORBIDDEN', 'Missing required permission "employees.write".', req.correlationId);
+        return;
+      }
+      if (!isAttendance && !isEmployee && !perms.includes('leave.request') && !perms.includes('employees.write')) {
+        sendApiError(
+          res,
+          403,
+          'FORBIDDEN',
+          'Missing required permission "leave.request" or "employees.write".',
+          req.correlationId,
+        );
+        return;
+      }
+      if ((status === 'approved' || status === 'rejected') && !perms.includes('leave.approve')) {
+        sendApiError(res, 403, 'FORBIDDEN', 'Missing required permission "leave.approve".', req.correlationId);
+        return;
+      }
+    }
+
+    const moduleSpec = await getModuleAllowedStatuses(supabase, orgId, moduleKey);
+    if (moduleSpec && !moduleSpec.statuses.includes(status)) {
+      sendApiError(
+        res,
+        400,
+        'VALIDATION_ERROR',
+        `Invalid status "${status}" for module "${moduleKey}". Allowed: ${moduleSpec.statuses.join(', ')}.`,
+        req.correlationId,
+      );
       return;
     }
 
@@ -2203,58 +2238,61 @@ tenantRouter.post('/records', requirePermission('records.write'), async (req: Au
       return;
     }
 
-    const { data: created, error } = await supabase
-      .from('tenant_records')
-      .insert({
-        organization_id: orgId,
-        module_key: moduleKey,
-        title,
-        status,
-        data_json: dataJson,
-        created_by_uid: req.user!.uid,
-      })
-      .select()
-      .single();
-
-    if (error || !created) throw new Error('Record insert failed.');
-
-    await enqueueOutboxEvent({
-      organizationId: orgId,
-      eventType: 'record.created',
-      correlationId: req.correlationId ?? 'req',
-      payload: { record_id: created.id, module_key: moduleKey, title },
-    });
-
     const assigneeEmail =
       typeof (dataJson as Record<string, unknown>).assigneeEmail === 'string'
         ? String((dataJson as Record<string, unknown>).assigneeEmail).trim()
         : '';
+    const extraEvents =
+      assigneeEmail && assigneeEmail.includes('@')
+        ? [
+            {
+              event_id: crypto.randomUUID(),
+              event_type: 'record.assigned',
+              payload_json: {
+                module_key: moduleKey,
+                title,
+                status,
+                recipient: assigneeEmail.toLowerCase(),
+              },
+            },
+          ]
+        : [];
+
+    const { data: created, error } = await supabase.rpc('tx_create_tenant_record', {
+      p_organization_id: orgId,
+      p_module_key: moduleKey,
+      p_title: title,
+      p_status: status,
+      p_data_json: dataJson,
+      p_created_by_uid: req.user!.uid,
+      p_actor_user_id: req.internalUserId ?? null,
+      p_actor_email: req.user!.email,
+      p_correlation_id: req.correlationId ?? 'req',
+      p_event_id: crypto.randomUUID(),
+      p_extra_events: extraEvents,
+      p_audit_metadata: {
+        module_key: moduleKey,
+        status,
+        assigned_to: assigneeEmail || undefined,
+      },
+    });
+
+    if (error || !created) throw new Error(error?.message || 'Record insert failed.');
+    const createdRec = created as Record<string, unknown>;
+
     if (assigneeEmail && assigneeEmail.includes('@')) {
-      void notifyWorkflowChange({
+      void sendWorkflowNotifications({
         supabase,
         orgId,
         orgName: req.tenant!.organizationName,
         recipientEmail: assigneeEmail,
         subject: `Assigned: ${title}`,
-        body: `${req.user!.email} assigned record #${created.id} ("${title}") in ${moduleKey} to you (stage: ${status}).`,
-        eventType: 'record.assigned',
+        body: `${req.user!.email} assigned record #${createdRec.id} ("${title}") in ${moduleKey} to you (stage: ${status}).`,
         correlationId: req.correlationId ?? 'req',
-        payload: { record_id: created.id, module_key: moduleKey, title, status },
       }).catch(() => undefined);
     }
 
-    await recordAuditEvent({
-      organizationId: orgId,
-      actorUserId: req.internalUserId,
-      actorEmail: req.user!.email,
-      action: 'RECORD_CREATED',
-      resourceType: 'tenant_record',
-      resourceId: String(created.id),
-      correlationId: req.correlationId ?? 'req',
-      metadata: { module_key: moduleKey, status, assigned_to: assigneeEmail || undefined },
-    });
-
-    const responseBody = { record: created, correlation_id: req.correlationId };
+    const responseBody = { record: createdRec, correlation_id: req.correlationId };
     if (idempotencyKey) {
       await storeIdempotencyResult({
         supabase,
@@ -2282,18 +2320,13 @@ tenantRouter.patch('/records/:recordId', requirePermission('records.write'), asy
       sendApiError(res, 400, 'VALIDATION_ERROR', 'Valid record ID is required.', req.correlationId);
       return;
     }
-    const status = typeof req.body?.status === 'string' ? req.body.status.trim() : undefined;
-    const title = typeof req.body?.title === 'string' ? req.body.title.trim() : undefined;
+    const status = typeof req.body?.status === 'string' && req.body.status.trim() ? req.body.status.trim() : undefined;
+    const title = typeof req.body?.title === 'string' && req.body.title.trim() ? req.body.title.trim() : undefined;
     const hasDataJson =
       req.body?.dataJson !== undefined &&
       req.body?.dataJson !== null &&
       typeof req.body.dataJson === 'object' &&
       !Array.isArray(req.body.dataJson);
-
-    const updates: Record<string, unknown> = { updated_at: new Date().toISOString() };
-    if (status) updates.status = status;
-    if (title) updates.title = title;
-    if (hasDataJson) updates.data_json = req.body.dataJson;
 
     const { data: previous } = await supabase
       .from('tenant_records')
@@ -2315,43 +2348,132 @@ tenantRouter.patch('/records/:recordId', requirePermission('records.write'), asy
     const nextAssignee =
       typeof nextData.assigneeEmail === 'string' ? nextData.assigneeEmail.trim().toLowerCase() : '';
 
-    if (previous.module_key === 'variation.leadflow' && nextAssignee !== prevAssignee && !perms.includes('leads.assign')) {
-      sendApiError(res, 403, 'FORBIDDEN', 'Missing required permission "leads.assign".', req.correlationId);
-      return;
-    }
-    if (
-      previous.module_key === 'variation.hrflow' &&
-      status &&
-      (status === 'approved' || status === 'rejected') &&
-      status !== previous.status &&
-      !perms.includes('leave.approve')
-    ) {
-      sendApiError(res, 403, 'FORBIDDEN', 'Missing required permission "leave.approve".', req.correlationId);
-      return;
+    if (previous.module_key === 'variation.leadflow') {
+      if (nextAssignee !== prevAssignee && !perms.includes('leads.assign')) {
+        sendApiError(res, 403, 'FORBIDDEN', 'Missing required permission "leads.assign".', req.correlationId);
+        return;
+      }
+      if (status === 'estimate_sent' && status !== previous.status && !perms.includes('leads.estimate')) {
+        sendApiError(res, 403, 'FORBIDDEN', 'Missing required permission "leads.estimate".', req.correlationId);
+        return;
+      }
+      if ((status === 'won' || status === 'lost') && status !== previous.status && !perms.includes('leads.close')) {
+        sendApiError(res, 403, 'FORBIDDEN', 'Missing required permission "leads.close".', req.correlationId);
+        return;
+      }
+      if (
+        !perms.includes('leads.create') &&
+        !perms.includes('leads.assign') &&
+        !perms.includes('leads.estimate') &&
+        !perms.includes('leads.close')
+      ) {
+        sendApiError(
+          res,
+          403,
+          'FORBIDDEN',
+          'Missing LeadFlow write permission ("leads.create", "leads.assign", "leads.estimate", or "leads.close").',
+          req.correlationId,
+        );
+        return;
+      }
     }
 
-    const { data: updated, error } = await supabase
-      .from('tenant_records')
-      .update(updates)
-      .eq('id', recordId)
-      .eq('organization_id', orgId)
-      .select()
-      .single();
+    if (previous.module_key === 'variation.hrflow') {
+      if (
+        status &&
+        (status === 'approved' || status === 'rejected') &&
+        status !== previous.status &&
+        !perms.includes('leave.approve')
+      ) {
+        sendApiError(res, 403, 'FORBIDDEN', 'Missing required permission "leave.approve".', req.correlationId);
+        return;
+      }
+      const isAttendance = nextData.recordKind === 'attendance' || nextData.requestType === 'Attendance';
+      const isEmployee = nextData.recordKind === 'employee';
+      if (isAttendance && !perms.includes('attendance.record')) {
+        sendApiError(res, 403, 'FORBIDDEN', 'Missing required permission "attendance.record".', req.correlationId);
+        return;
+      }
+      if (isEmployee && !perms.includes('employees.write')) {
+        sendApiError(res, 403, 'FORBIDDEN', 'Missing required permission "employees.write".', req.correlationId);
+        return;
+      }
+      if (
+        !isAttendance &&
+        !isEmployee &&
+        !perms.includes('leave.request') &&
+        !perms.includes('employees.write') &&
+        !perms.includes('leave.approve')
+      ) {
+        sendApiError(
+          res,
+          403,
+          'FORBIDDEN',
+          'Missing HRFlow write permission ("leave.request", "employees.write", or "leave.approve").',
+          req.correlationId,
+        );
+        return;
+      }
+    }
 
-    if (error || !updated) throw new Error('Record update failed.');
+    if (status) {
+      const moduleSpec = await getModuleAllowedStatuses(supabase, orgId, String(previous.module_key));
+      if (moduleSpec && !moduleSpec.statuses.includes(status)) {
+        sendApiError(
+          res,
+          400,
+          'VALIDATION_ERROR',
+          `Invalid status "${status}" for module "${String(previous.module_key)}". Allowed: ${moduleSpec.statuses.join(', ')}.`,
+          req.correlationId,
+        );
+        return;
+      }
+      if (status !== previous.status && !moduleSpec?.hasCustomStages) {
+        if (
+          previous.module_key === 'variation.leadflow' &&
+          !canTransitionLeadStage(previous.status as LeadStage, status as LeadStage)
+        ) {
+          sendApiError(
+            res,
+            422,
+            'INVALID_TRANSITION',
+            `Invalid LeadFlow stage transition from "${String(previous.status)}" to "${status}".`,
+            req.correlationId,
+          );
+          return;
+        }
+        if (
+          previous.module_key === 'variation.hrflow' &&
+          !canTransitionLeaveStatus(previous.status as LeaveRequestStatus, status as LeaveRequestStatus)
+        ) {
+          sendApiError(
+            res,
+            422,
+            'INVALID_TRANSITION',
+            `Invalid HRFlow leave transition from "${String(previous.status)}" to "${status}".`,
+            req.correlationId,
+          );
+          return;
+        }
+      }
+    }
+
+    const nextTitle = title ?? String(previous.title);
+    const nextStatus = status ?? String(previous.status);
+    const txEvents: { event_id: string; event_type: string; payload_json: Record<string, unknown> }[] = [];
+    let pendingNotification: { recipientEmail: string; subject: string; body: string } | null = null;
 
     if (nextAssignee && nextAssignee !== prevAssignee && nextAssignee.includes('@')) {
-      void notifyWorkflowChange({
-        supabase,
-        orgId,
-        orgName: req.tenant!.organizationName,
+      txEvents.push({
+        event_id: crypto.randomUUID(),
+        event_type: 'record.assigned',
+        payload_json: { title: nextTitle, status: nextStatus, recipient: nextAssignee },
+      });
+      pendingNotification = {
         recipientEmail: nextAssignee,
-        subject: `Assigned: ${String(updated.title)}`,
-        body: `${req.user!.email} assigned record #${recordId} ("${String(updated.title)}") to you (stage: ${String(updated.status)}).`,
-        eventType: 'record.assigned',
-        correlationId: req.correlationId ?? 'req',
-        payload: { record_id: recordId, title: updated.title, status: updated.status },
-      }).catch(() => undefined);
+        subject: `Assigned: ${nextTitle}`,
+        body: `${req.user!.email} assigned record #${recordId} ("${nextTitle}") to you (stage: ${nextStatus}).`,
+      };
     } else if (status && status !== previous.status) {
       let targetEmail = nextAssignee;
       if (!targetEmail && previous.created_by_uid) {
@@ -2363,30 +2485,58 @@ tenantRouter.patch('/records/:recordId', requirePermission('records.write'), asy
         if (creator?.email) targetEmail = String(creator.email);
       }
       if (targetEmail && targetEmail.toLowerCase() !== req.user!.email.toLowerCase()) {
-        void notifyWorkflowChange({
-          supabase,
-          orgId,
-          orgName: req.tenant!.organizationName,
-          recipientEmail: targetEmail,
-          subject: `Status updated: ${String(updated.title)} → ${status.replace(/_/g, ' ')}`,
-          body: `${req.user!.email} updated "${String(updated.title)}" (#${recordId}) from "${String(previous.status).replace(/_/g, ' ')}" to "${status.replace(/_/g, ' ')}".`,
-          eventType: 'workflow.status_changed',
-          correlationId: req.correlationId ?? 'req',
-          payload: { record_id: recordId, previous_status: previous.status, status },
-        }).catch(() => undefined);
+        const normalizedTarget = targetEmail.toLowerCase();
+        txEvents.push({
+          event_id: crypto.randomUUID(),
+          event_type: 'workflow.status_changed',
+          payload_json: {
+            previous_status: previous.status,
+            status,
+            recipient: normalizedTarget,
+          },
+        });
+        pendingNotification = {
+          recipientEmail: normalizedTarget,
+          subject: `Status updated: ${nextTitle} → ${status.replace(/_/g, ' ')}`,
+          body: `${req.user!.email} updated "${nextTitle}" (#${recordId}) from "${String(previous.status).replace(/_/g, ' ')}" to "${status.replace(/_/g, ' ')}".`,
+        };
       }
     }
 
-    await recordAuditEvent({
-      organizationId: orgId,
-      actorUserId: req.internalUserId,
-      actorEmail: req.user!.email,
-      action: 'RECORD_UPDATED',
-      resourceType: 'tenant_record',
-      resourceId: String(recordId),
-      correlationId: req.correlationId ?? 'req',
-      metadata: { status, title_changed: Boolean(title), fields_updated: hasDataJson },
+    const { data: updated, error } = await supabase.rpc('tx_update_tenant_record', {
+      p_organization_id: orgId,
+      p_record_id: recordId,
+      p_title: title ?? null,
+      p_status: status ?? null,
+      p_has_data_json: hasDataJson,
+      p_data_json: hasDataJson ? req.body.dataJson : {},
+      p_actor_user_id: req.internalUserId ?? null,
+      p_actor_email: req.user!.email,
+      p_correlation_id: req.correlationId ?? 'req',
+      p_events: txEvents,
+      p_audit_metadata: { status, title_changed: Boolean(title), fields_updated: hasDataJson },
     });
+
+    if (error) {
+      if (/RECORD_NOT_FOUND/i.test(error.message)) {
+        sendApiError(res, 404, 'NOT_FOUND', 'Record not found in active organization.', req.correlationId);
+        return;
+      }
+      throw new Error(error.message || 'Record update failed.');
+    }
+    if (!updated) throw new Error('Record update failed.');
+
+    if (pendingNotification) {
+      void sendWorkflowNotifications({
+        supabase,
+        orgId,
+        orgName: req.tenant!.organizationName,
+        recipientEmail: pendingNotification.recipientEmail,
+        subject: pendingNotification.subject,
+        body: pendingNotification.body,
+        correlationId: req.correlationId ?? 'req',
+      }).catch(() => undefined);
+    }
 
     res.json({ record: updated, correlation_id: req.correlationId });
   } catch (error) {
@@ -2405,28 +2555,58 @@ tenantRouter.delete('/records/:recordId', requirePermission('records.write'), as
       return;
     }
 
-    const { data: deleted, error } = await supabase
+    const { data: previous } = await supabase
       .from('tenant_records')
-      .delete()
+      .select('id, module_key, deleted_at')
       .eq('id', recordId)
       .eq('organization_id', orgId)
-      .select('id');
+      .maybeSingle();
 
-    if (error) throw new Error('Delete failed.');
-    if (!deleted || deleted.length === 0) {
+    if (!previous || previous.deleted_at) {
       sendApiError(res, 404, 'NOT_FOUND', 'Record not found in active organization.', req.correlationId);
       return;
     }
 
-    await recordAuditEvent({
-      organizationId: orgId,
-      actorUserId: req.internalUserId,
-      actorEmail: req.user!.email,
-      action: 'RECORD_DELETED',
-      resourceType: 'tenant_record',
-      resourceId: String(recordId),
-      correlationId: req.correlationId ?? 'req',
+    const perms = req.tenant!.permissions;
+    if (previous.module_key === 'variation.leadflow' && !perms.includes('leads.close')) {
+      sendApiError(res, 403, 'FORBIDDEN', 'Missing required permission "leads.close".', req.correlationId);
+      return;
+    }
+    if (
+      previous.module_key === 'variation.hrflow' &&
+      !perms.includes('employees.write') &&
+      !perms.includes('leave.approve')
+    ) {
+      sendApiError(
+        res,
+        403,
+        'FORBIDDEN',
+        'Missing required permission "employees.write" or "leave.approve".',
+        req.correlationId,
+      );
+      return;
+    }
+
+    const { data: deleted, error } = await supabase.rpc('tx_delete_tenant_record', {
+      p_organization_id: orgId,
+      p_record_id: recordId,
+      p_actor_user_id: req.internalUserId ?? null,
+      p_actor_email: req.user!.email,
+      p_correlation_id: req.correlationId ?? 'req',
+      p_event_id: crypto.randomUUID(),
     });
+
+    if (error) {
+      if (/RECORD_NOT_FOUND/i.test(error.message)) {
+        sendApiError(res, 404, 'NOT_FOUND', 'Record not found in active organization.', req.correlationId);
+        return;
+      }
+      throw new Error(error.message || 'Delete failed.');
+    }
+    if (!deleted) {
+      sendApiError(res, 404, 'NOT_FOUND', 'Record not found in active organization.', req.correlationId);
+      return;
+    }
 
     res.json({ deleted: true, id: recordId, correlation_id: req.correlationId });
   } catch (error) {
@@ -2870,7 +3050,7 @@ tenantRouter.get(
       preferences: (rows ?? []).map((p) => ({
         id: Number(p.id),
         recipient: String(p.recipient),
-        channel: String(p.channel) as 'in-app' | 'email' | 'sms',
+        channel: String(p.channel) as 'in-app' | 'email',
         unsubscribed: Boolean(p.unsubscribed),
         updatedAt: String(p.updated_at),
       })),
@@ -2898,8 +3078,18 @@ tenantRouter.put(
       const orgId = req.tenant!.organizationId;
       const recipient =
         typeof req.body?.recipient === 'string' ? req.body.recipient.trim().toLowerCase() : '';
-      const channel =
-        req.body?.channel === 'email' || req.body?.channel === 'sms' ? req.body.channel : 'in-app';
+      const rawChannel = typeof req.body?.channel === 'string' ? req.body.channel.trim() : 'in-app';
+      if (rawChannel !== 'in-app' && rawChannel !== 'email') {
+        sendApiError(
+          res,
+          400,
+          'VALIDATION_ERROR',
+          'Notification channel must be "in-app" or "email".',
+          req.correlationId,
+        );
+        return;
+      }
+      const channel = rawChannel;
       const unsubscribed = Boolean(req.body?.unsubscribed);
 
       if (!recipient) {
@@ -3479,8 +3669,8 @@ tenantRouter.post('/import', requirePermission('records.write'), async (req: Aut
   try {
     const supabase = getSupabaseAdmin();
     const orgId = req.tenant!.organizationId;
-    const rawRecords = Array.isArray(req.body?.records) ? req.body.records : null;
-    const rawModules = Array.isArray(req.body?.modules) ? req.body.modules : [];
+    const rawRecords: unknown[] | null = Array.isArray(req.body?.records) ? (req.body.records as unknown[]) : null;
+    const rawModules: unknown[] = Array.isArray(req.body?.modules) ? (req.body.modules as unknown[]) : [];
 
     if (!rawRecords) {
       sendApiError(
@@ -3504,124 +3694,65 @@ tenantRouter.post('/import', requirePermission('records.write'), async (req: Aut
       return;
     }
 
-    let modulesRestored = 0;
-    for (const mod of rawModules.slice(0, 20)) {
-      if (!mod || typeof mod !== 'object') continue;
-      const mObj = mod as Record<string, unknown>;
-      const moduleKey = String(mObj.module_key ?? mObj.moduleKey ?? '').trim();
-      if (!moduleKey) continue;
-      await supabase
-        .from('tenant_modules')
-        .upsert(
-          {
-            organization_id: orgId,
-            module_key: moduleKey,
-            enabled: Boolean(mObj.enabled),
-            config_json: (mObj.config_json ?? mObj.configJson ?? {}) as Record<string, unknown>,
-            updated_at: new Date().toISOString(),
-          },
-          { onConflict: 'organization_id,module_key' },
-        );
-      modulesRestored += 1;
-    }
+    const normalizedModules = rawModules
+      .slice(0, 20)
+      .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === 'object'))
+      .map((mObj) => ({
+        module_key: String(mObj.module_key ?? mObj.moduleKey ?? '').trim(),
+        enabled: Boolean(mObj.enabled),
+        config_json: (mObj.config_json ?? mObj.configJson ?? {}) as Record<string, unknown>,
+      }))
+      .filter((m) => Boolean(m.module_key));
 
-    const { data: existingRows } = await supabase
-      .from('tenant_records')
-      .select('module_key, title')
-      .eq('organization_id', orgId)
-      .is('deleted_at', null);
-
-    const existingKeys = new Set(
-      (existingRows ?? []).map((r) => `${String(r.module_key)}::${String(r.title).toLowerCase()}`),
-    );
-
-    const toInsert: {
-      organization_id: number;
-      module_key: string;
-      title: string;
-      status: string;
-      data_json: Record<string, unknown>;
-      created_by_uid: string;
-    }[] = [];
-
-    let skippedDuplicates = 0;
-    for (const rec of rawRecords.slice(0, 200)) {
-      if (!rec || typeof rec !== 'object') continue;
-      const rObj = rec as Record<string, unknown>;
-      const moduleKey = String(rObj.module_key ?? rObj.moduleKey ?? 'core.records').trim();
-      const title = String(rObj.title ?? '').trim().slice(0, 200);
-      if (!title) continue;
-
-      const dedupKey = `${moduleKey}::${title.toLowerCase()}`;
-      if (existingKeys.has(dedupKey)) {
-        skippedDuplicates += 1;
-        continue;
-      }
-      existingKeys.add(dedupKey);
-
-      toInsert.push({
-        organization_id: orgId,
-        module_key: moduleKey,
-        title,
+    const normalizedRecords = rawRecords
+      .slice(0, 200)
+      .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === 'object'))
+      .map((rObj) => ({
+        module_key: String(rObj.module_key ?? rObj.moduleKey ?? 'core.records').trim(),
+        title: String(rObj.title ?? '').trim().slice(0, 200),
         status: String(rObj.status ?? 'open').trim() || 'open',
         data_json: (rObj.data_json ?? rObj.dataJson ?? {}) as Record<string, unknown>,
-        created_by_uid: req.user!.uid,
-      });
-    }
+      }))
+      .filter((r) => Boolean(r.title));
 
-    if (toInsert.length > 0) {
-      const quotas = await getOrgQuotas(supabase, orgId);
-      const { count: currentRecords } = await supabase
-        .from('tenant_records')
-        .select('id', { count: 'exact', head: true })
-        .eq('organization_id', orgId)
-        .is('deleted_at', null);
+    const quotas = await getOrgQuotas(supabase, orgId);
+    const { data: importRes, error: importErr } = await supabase.rpc('tx_import_tenant_data', {
+      p_organization_id: orgId,
+      p_actor_user_id: req.internalUserId ?? null,
+      p_actor_email: req.user!.email,
+      p_actor_uid: req.user!.uid,
+      p_correlation_id: req.correlationId ?? 'req',
+      p_event_id: crypto.randomUUID(),
+      p_max_records: quotas.maxRecords,
+      p_modules: normalizedModules,
+      p_records: normalizedRecords,
+    });
 
-      if ((currentRecords ?? 0) + toInsert.length > quotas.maxRecords) {
+    if (importErr) {
+      const quotaMatch = /QUOTA_EXCEEDED:(\d+):(\d+)/i.exec(importErr.message);
+      if (quotaMatch) {
         sendApiError(
           res,
           403,
           'QUOTA_EXCEEDED',
-          `Restore exceeds record quota (${currentRecords ?? 0} + ${toInsert.length} > ${quotas.maxRecords}). Increase Max Records in Tenant Settings.`,
+          `Restore exceeds record quota (${quotaMatch[1]} + ${quotaMatch[2]} > ${quotas.maxRecords}). Increase Max Records in Tenant Settings.`,
           req.correlationId,
         );
         return;
       }
-
-      const { error: insErr } = await supabase.from('tenant_records').insert(toInsert);
-      if (insErr) throw new Error('Failed to insert restored records.');
+      throw new Error(importErr.message || 'Failed to restore tenant backup.');
     }
 
-    await enqueueOutboxEvent({
-      organizationId: orgId,
-      eventType: 'tenant.backup_restored',
-      correlationId: req.correlationId ?? 'req',
-      payload: {
-        records_restored: toInsert.length,
-        skipped_duplicates: skippedDuplicates,
-        modules_restored: modulesRestored,
-      },
-    });
-
-    await recordAuditEvent({
-      organizationId: orgId,
-      actorUserId: req.internalUserId,
-      actorEmail: req.user!.email,
-      action: 'TENANT_DATA_RESTORED',
-      resourceType: 'organization',
-      resourceId: String(orgId),
-      correlationId: req.correlationId ?? 'req',
-      metadata: {
-        records_restored: toInsert.length,
-        skipped_duplicates: skippedDuplicates,
-        modules_restored: modulesRestored,
-      },
-    });
+    const summary = (importRes ?? {}) as {
+      recordsRestored?: number;
+      skippedDuplicates?: number;
+      modulesRestored?: number;
+    };
 
     res.status(201).json({
-      recordsRestored: toInsert.length,
-      skippedDuplicates,
-      modulesRestored,
+      recordsRestored: Number(summary.recordsRestored ?? 0),
+      skippedDuplicates: Number(summary.skippedDuplicates ?? 0),
+      modulesRestored: Number(summary.modulesRestored ?? 0),
       correlation_id: req.correlationId,
     });
   } catch (error) {
@@ -3645,7 +3776,8 @@ tenantRouter.post('/security-check', requirePermission('audit.read'), async (req
     const { data: activeRecords } = await supabase
       .from('tenant_records')
       .select('id, organization_id')
-      .eq('organization_id', activeOrgId);
+      .eq('organization_id', activeOrgId)
+      .is('deleted_at', null);
     const rows = activeRecords ?? [];
     const leakDetected = rows.some((r) => Number(r.organization_id) !== activeOrgId);
 
@@ -3655,6 +3787,7 @@ tenantRouter.post('/security-check', requirePermission('audit.read'), async (req
         .from('tenant_records')
         .select('id')
         .eq('organization_id', otherOrgId)
+        .is('deleted_at', null)
         .limit(1);
       if (foreignRecords?.[0]) {
         const { data: attemptedUpdate } = await supabase
@@ -3662,6 +3795,7 @@ tenantRouter.post('/security-check', requirePermission('audit.read'), async (req
           .update({ updated_at: new Date().toISOString() })
           .eq('id', foreignRecords[0].id)
           .eq('organization_id', activeOrgId)
+          .is('deleted_at', null)
           .select('id');
         idorBlocked = !attemptedUpdate || attemptedUpdate.length === 0;
       }
@@ -3761,7 +3895,10 @@ tenantRouter.post('/api-keys', requirePermission('orgs.manage'), async (req: Aut
     }
 
     const allowedCallerPerms = new Set(req.tenant!.permissions);
-    const { data: catalogPerms } = await supabase.from('permissions').select('key');
+    const { data: catalogPerms } = await supabase
+      .from('permissions')
+      .select('key')
+      .or(`organization_id.is.null,organization_id.eq.${orgId}`);
     const catalogSet = new Set((catalogPerms ?? []).map((p) => String(p.key)));
     const grantedPerms = Array.from(new Set(requestedPerms)).filter(
       (p) => catalogSet.has(p) && allowedCallerPerms.has(p),

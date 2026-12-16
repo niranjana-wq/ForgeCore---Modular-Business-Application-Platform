@@ -5,6 +5,52 @@ export const LOCALE_LABELS: Record<SupportedLocale, string> = {
   'ta-IN': 'தமிழ் (Tamil)',
 };
 
+export type UiTranslationKey =
+  | 'nav.overview'
+  | 'nav.organizations'
+  | 'nav.access'
+  | 'nav.records'
+  | 'nav.outbox'
+  | 'nav.security'
+  | 'nav.account'
+  | 'shell.workspaceTenant'
+  | 'shell.inbox'
+  | 'shell.refresh'
+  | 'shell.language';
+
+const UI_TRANSLATIONS: Record<SupportedLocale, Record<UiTranslationKey, string>> = {
+  'en-US': {
+    'nav.overview': 'Overview',
+    'nav.organizations': 'Organizations',
+    'nav.access': 'Roles & Permissions',
+    'nav.records': 'Variations & Records',
+    'nav.outbox': 'Outbox & Adapters',
+    'nav.security': 'Audit & Security',
+    'nav.account': 'Account Settings',
+    'shell.workspaceTenant': 'Workspace Tenant',
+    'shell.inbox': 'Inbox',
+    'shell.refresh': 'Refresh',
+    'shell.language': 'Language',
+  },
+  'ta-IN': {
+    'nav.overview': 'மேலோட்டம்',
+    'nav.organizations': 'நிறுவனங்கள்',
+    'nav.access': 'பங்குகள் & அனுமதிகள்',
+    'nav.records': 'மாறுபாடுகள் & பதிவுகள்',
+    'nav.outbox': 'அவுட்பாக்ஸ் & இணைப்புகள்',
+    'nav.security': 'தணிக்கை & பாதுகாப்பு',
+    'nav.account': 'கணக்கு அமைப்புகள்',
+    'shell.workspaceTenant': 'பணியிட நிறுவனம்',
+    'shell.inbox': 'அஞ்சல் பெட்டி',
+    'shell.refresh': 'புதுப்பி',
+    'shell.language': 'மொழி',
+  },
+};
+
+export function t(locale: SupportedLocale, key: UiTranslationKey): string {
+  return UI_TRANSLATIONS[locale]?.[key] ?? UI_TRANSLATIONS['en-US'][key];
+}
+
 export function formatLocalizedNumber(value: number, locale: SupportedLocale = 'en-US'): string {
   return new Intl.NumberFormat(locale).format(value);
 }

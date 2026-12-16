@@ -532,12 +532,53 @@ export async function processBackgroundJobsForOrganization(params: {
   return { scanned: dueJobs.length, completed, failed, reclaimed };
 }
 
+export async function cleanupExpiredSecurityRecords(nowIso = new Date().toISOString()): Promise<{
+  deletedRevokedSessions: number;
+  deletedIdempotencyKeys: number;
+}> {
+  if (!isSupabaseServerConfigured()) {
+    return { deletedRevokedSessions: 0, deletedIdempotencyKeys: 0 };
+  }
+  const supabase = getSupabaseAdmin();
+  let deletedRevokedSessions = 0;
+  let deletedIdempotencyKeys = 0;
+
+  try {
+    const { data: revokedRows, error: revErr } = await supabase
+      .from('revoked_sessions')
+      .delete()
+      .lte('expires_at', nowIso)
+      .select('id');
+    if (!revErr && Array.isArray(revokedRows)) {
+      deletedRevokedSessions = revokedRows.length;
+    }
+  } catch {
+    // Non-fatal if table does not exist yet
+  }
+
+  try {
+    const { data: idempRows, error: idempErr } = await supabase
+      .from('idempotency_keys')
+      .delete()
+      .lte('expires_at', nowIso)
+      .select('id');
+    if (!idempErr && Array.isArray(idempRows)) {
+      deletedIdempotencyKeys = idempRows.length;
+    }
+  } catch {
+    // Non-fatal if table does not exist yet
+  }
+
+  return { deletedRevokedSessions, deletedIdempotencyKeys };
+}
+
 let workerRunning = false;
 
 export async function sweepPendingOutbox(): Promise<void> {
   if (workerRunning || !isSupabaseServerConfigured()) return;
   workerRunning = true;
   try {
+    await cleanupExpiredSecurityRecords();
     const supabase = getSupabaseAdmin();
     const { data: rows } = await supabase
       .from('outbox_events')

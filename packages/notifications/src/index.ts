@@ -1,4 +1,4 @@
-export type NotificationChannel = 'in-app' | 'email' | 'sms';
+export type NotificationChannel = 'in-app' | 'email';
 export type NotificationDeliveryState = 'queued' | 'delivered' | 'failed' | 'retried';
 
 export interface NotificationMessage {
@@ -90,26 +90,6 @@ export class InAppNotificationAdapter implements NotificationAdapter {
     return {
       status: 'delivered',
       detail: `In-app notification delivered to ${message.recipient}.`,
-    };
-  }
-}
-
-export class SmsNotificationAdapter implements NotificationAdapter {
-  readonly channel: NotificationChannel = 'sms';
-  private readonly configured: boolean;
-  constructor(configured = false) {
-    this.configured = configured;
-  }
-  async send(message: NotificationMessage): Promise<NotificationResult> {
-    if (!this.configured) {
-      return {
-        status: 'queued',
-        detail: `SMS provider not configured; queued for ${message.recipient}.`,
-      };
-    }
-    return {
-      status: 'delivered',
-      detail: `SMS dispatched to ${message.recipient}.`,
     };
   }
 }

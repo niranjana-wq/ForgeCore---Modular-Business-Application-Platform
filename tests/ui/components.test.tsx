@@ -7,9 +7,12 @@ import {
   MetricStrip,
   NoticeBanner,
 } from '../../src/packages/forgecore-ui/index.tsx';
+import { LayoutDashboard } from 'lucide-react';
+import { AppShell } from '../../src/packages/forgecore-app-shell/index.tsx';
 import { NotificationsInboxModal } from '../../src/components/NotificationsInboxModal.tsx';
 import { OrganizationsView } from '../../src/views/OrganizationsView.tsx';
-import { formatLocalizedDate, formatLocalizedNumber } from '../../src/lib/i18n.ts';
+import { RecordsVariationView } from '../../src/views/RecordsVariationView.tsx';
+import { formatLocalizedDate, formatLocalizedNumber, t } from '../../src/lib/i18n.ts';
 
 describe('ForgeCore UI Components & Localization', () => {
   it('renders accessible Button, ErrorBanner, and NoticeBanner', () => {
@@ -144,6 +147,77 @@ describe('ForgeCore UI Components & Localization', () => {
 
     expect(screen.getByLabelText('Role for owner@acme.com')).toBeDisabled();
     expect(screen.getByText('Last active owner (protected)')).toBeInTheDocument();
+  });
+
+  it('exposes LeadFlow lost stage in RecordsVariationView pipeline board', () => {
+    render(
+      <RecordsVariationView
+        modules={[
+          {
+            id: 1,
+            organizationId: 1,
+            moduleKey: 'variation.leadflow',
+            enabled: true,
+            configJson: {},
+            updatedAt: '2026-12-15T00:00:00Z',
+          },
+        ]}
+        records={[
+          {
+            id: 42,
+            organizationId: 1,
+            moduleKey: 'variation.leadflow',
+            title: 'Lost HVAC Bid',
+            status: 'lost',
+            dataJson: { serviceType: 'HVAC Install' },
+            createdByUid: 'u1',
+            createdAt: '2026-12-15T00:00:00Z',
+            updatedAt: '2026-12-15T00:00:00Z',
+          },
+        ]}
+        members={[]}
+        currentUserEmail="owner@acme.com"
+        onToggleModule={async () => undefined}
+        onCreateModule={async () => undefined}
+        onDeleteModule={async () => undefined}
+        onSaveModuleSchema={async () => undefined}
+        onCreateRecord={async () => undefined}
+        onUpdateRecord={async () => undefined}
+        onUpdateRecordStatus={async () => undefined}
+        onDeleteRecord={async () => undefined}
+      />,
+    );
+
+    fireEvent.click(screen.getAllByRole('button', { name: 'Open Board' })[0]);
+    expect(screen.getByText('new → qualified → estimate_sent → won → lost')).toBeInTheDocument();
+    expect(screen.getByText('Lost HVAC Bid')).toBeInTheDocument();
+    expect(screen.getAllByText('lost').length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('wires i18n translations into AppShell for en-US and ta-IN locales', () => {
+    expect(t('en-US', 'nav.overview')).toBe('Overview');
+    expect(t('ta-IN', 'nav.overview')).toBe('மேலோட்டம்');
+    render(
+      <AppShell
+        brandName="ForgeCore"
+        sectionLabel={t('ta-IN', 'nav.overview')}
+        navItems={[{ id: 'overview', label: t('ta-IN', 'nav.overview'), icon: LayoutDashboard }]}
+        activeNavId="overview"
+        onSelectNav={() => undefined}
+        memberships={[]}
+        activeOrgId={null}
+        onSelectOrg={() => undefined}
+        userEmail="owner@acme.com"
+        darkMode={false}
+        onToggleDarkMode={() => undefined}
+        workspaceTenantLabel={t('ta-IN', 'shell.workspaceTenant')}
+        onSignOut={() => undefined}
+      >
+        <div>Body</div>
+      </AppShell>,
+    );
+    expect(screen.getByText('பணியிட நிறுவனம்')).toBeInTheDocument();
+    expect(screen.getAllByText('மேலோட்டம்').length).toBeGreaterThanOrEqual(1);
   });
 });
 

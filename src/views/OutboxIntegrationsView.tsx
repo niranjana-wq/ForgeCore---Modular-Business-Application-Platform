@@ -50,7 +50,7 @@ interface OutboxIntegrationsViewProps {
   onRetryNotification: (notificationId: number) => Promise<void>;
   onSetNotificationPreference: (payload: {
     recipient: string;
-    channel: 'in-app' | 'email' | 'sms';
+    channel: 'in-app' | 'email';
     unsubscribed: boolean;
   }) => Promise<void>;
   onRegisterIntegration: (
@@ -99,7 +99,7 @@ export const OutboxIntegrationsView: React.FC<OutboxIntegrationsViewProps> = ({
   const [body, setBody] = useState('');
   const [notifFilter, setNotifFilter] = useState<'all' | 'in-app' | 'email' | 'failed'>('all');
   const [prefRecipient, setPrefRecipient] = useState('');
-  const [prefChannel, setPrefChannel] = useState<'in-app' | 'email' | 'sms'>('email');
+  const [prefChannel, setPrefChannel] = useState<'in-app' | 'email'>('email');
   const [prefUnsubscribed, setPrefUnsubscribed] = useState(true);
 
   const [jobType, setJobType] = useState('outbox.dispatch');
@@ -478,13 +478,12 @@ export const OutboxIntegrationsView: React.FC<OutboxIntegrationsViewProps> = ({
                   aria-label="Preference channel"
                   value={prefChannel}
                   onChange={(e) =>
-                    setPrefChannel(e.target.value as 'in-app' | 'email' | 'sms')
+                    setPrefChannel(e.target.value as 'in-app' | 'email')
                   }
                   className="w-full"
                 >
                   <option value="email">Email</option>
                   <option value="in-app">In-App</option>
-                  <option value="sms">SMS</option>
                 </Select>
               </div>
               <div className="sm:col-span-2">

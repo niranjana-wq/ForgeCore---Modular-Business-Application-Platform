@@ -152,19 +152,10 @@ export async function signUpWithEmail(
     throw new Error(errMsg);
   }
 
-  const { data, error } = await client.auth.signInWithPassword({
-    email: email.trim(),
-    password,
-  });
-
-  if (error) {
-    throw new Error(error.message);
-  }
-
   return {
-    user: data.user ?? null,
-    session: data.session ?? null,
-    needsEmailConfirmation: Boolean(data.user && !data.session),
+    user: null,
+    session: null,
+    needsEmailConfirmation: true,
   };
 }
 

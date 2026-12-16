@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import { Pool } from 'pg';
+import { CORE_PERMISSIONS } from '../src/core/bootstrap.ts';
 
 async function seed() {
   const databaseUrl = process.env.DATABASE_URL;
@@ -12,29 +13,13 @@ async function seed() {
   try {
     await client.query('begin');
 
-    // Seed core + LeadFlow + HRFlow permissions
-    const permissions = [
-      ['orgs.manage', 'core', 'Manage organization settings and API keys'],
-      ['members.manage', 'core', 'Invite, suspend, and revoke organization members'],
-      ['roles.manage', 'core', 'Create and assign roles and permissions'],
-      ['records.read', 'core', 'Read tenant records'],
-      ['records.write', 'core', 'Create, update, and delete tenant records'],
-      ['audit.read', 'core', 'Read and export organization audit logs'],
-      ['jobs.dispatch', 'core', 'Dispatch outbox events and background jobs'],
-      ['notifications.send', 'core', 'Send tenant notifications'],
-      ['integrations.manage', 'core', 'Configure external integration adapters'],
-      ['leads.create', 'leadflow', 'Create HVAC/plumbing leads'],
-      ['leads.assign', 'leadflow', 'Assign leads to estimators'],
-      ['employees.read', 'hrflow', 'View employee records'],
-      ['leave.approve', 'hrflow', 'Approve leave requests'],
-    ];
-
-    for (const [key, scope, description] of permissions) {
+    // Seed core + LeadFlow + HRFlow permissions from single source of truth
+    for (const perm of CORE_PERMISSIONS) {
       await client.query(
-        `insert into public.permissions (key, scope, description)
-         values ($1, $2, $3)
-         on conflict (key) do update set scope = excluded.scope, description = excluded.description`,
-        [key, scope, description],
+        `insert into public.permissions (key, scope, description, organization_id)
+         values ($1, $2, $3, null)
+         on conflict (key) where organization_id is null do update set scope = excluded.scope, description = excluded.description`,
+        [perm.key, perm.scope, perm.description],
       );
     }
 
@@ -54,7 +39,7 @@ async function seed() {
 
     await client.query('commit');
     console.log(
-      `Seeded ${permissions.length} permissions and organizations: LeadFlow=${orgA.rows[0].id}, HRFlow=${orgB.rows[0].id}`,
+      `Seeded ${CORE_PERMISSIONS.length} permissions and organizations: LeadFlow=${orgA.rows[0].id}, HRFlow=${orgB.rows[0].id}`,
     );
   } catch (err) {
     await client.query('rollback');

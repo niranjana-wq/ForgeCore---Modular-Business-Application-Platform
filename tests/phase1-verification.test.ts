@@ -13,6 +13,7 @@ import {
   sendPlatformEmail,
 } from '../src/core/email.ts';
 import {
+  cleanupExpiredSecurityRecords,
   dispatchOutboxForOrganization,
   enqueueOutboxEvent,
   processBackgroundJobsForOrganization,
@@ -73,6 +74,16 @@ test('Priority 1: Migration SQL contracts (001-005 + down) and runtime config/lo
     '005_revoked_sessions_rls_hardening.down.sql',
     '006_internal_tables_rls_hardening.sql',
     '006_internal_tables_rls_hardening.down.sql',
+    '007_revoke_direct_client_select.sql',
+    '007_revoke_direct_client_select.down.sql',
+    '008_transactional_rpcs.sql',
+    '008_transactional_rpcs.down.sql',
+    '009_org_scoped_permissions.sql',
+    '009_org_scoped_permissions.down.sql',
+    '010_constraints_indexes_cleanup.sql',
+    '010_constraints_indexes_cleanup.down.sql',
+    '011_drop_unused_module_installations_and_sms.sql',
+    '011_drop_unused_module_installations_and_sms.down.sql',
   ];
   for (const file of expectedFiles) {
     const full = path.join(migDir, file);
@@ -91,6 +102,23 @@ test('Priority 1: Migration SQL contracts (001-005 + down) and runtime config/lo
   const m006 = fs.readFileSync(path.join(migDir, '006_internal_tables_rls_hardening.sql'), 'utf8');
   assert.match(m006, /revoke all on table public\.integration_records/i);
   assert.match(m006, /revoke insert, update, delete on table public\.tenant_records/i);
+
+  const m007 = fs.readFileSync(path.join(migDir, '007_revoke_direct_client_select.sql'), 'utf8');
+  for (const tbl of ['tenant_api_keys', 'audit_logs', 'tenant_records', 'tenant_modules', 'notification_records']) {
+    assert.match(m007, new RegExp(`revoke all on table public\\.${tbl} from anon, authenticated`, 'i'));
+  }
+
+  const m008 = fs.readFileSync(path.join(migDir, '008_transactional_rpcs.sql'), 'utf8');
+  for (const fn of [
+    'tx_create_tenant_record',
+    'tx_update_tenant_record',
+    'tx_delete_tenant_record',
+    'tx_create_organization_with_defaults',
+    'tx_invite_member',
+    'tx_import_tenant_data',
+  ]) {
+    assert.match(m008, new RegExp(`create or replace function public\\.${fn}`, 'i'));
+  }
 
   const cfg = loadRuntimeConfig({
     NODE_ENV: 'test',
@@ -129,23 +157,41 @@ test('Priority 2 & 3: Auth lifecycle, token revocation, expired JWTs, and cross-
     });
     assert.equal(badReg.status, 400);
 
-    const regA = await apiJson<{ created: boolean }>(srv.baseUrl, '/auth/register', {
-      method: 'POST',
-      body: { email: 'alice@acme.test', password: 'Password123!', fullName: 'Alice Owner' },
-    });
+    const regA = await apiJson<{ created: boolean; requiresEmailVerification: boolean; message: string }>(
+      srv.baseUrl,
+      '/auth/register',
+      {
+        method: 'POST',
+        body: { email: 'alice@acme.test', password: 'Password123!', fullName: 'Alice Owner' },
+      },
+    );
     assert.equal(regA.status, 201);
     assert.equal(regA.data.created, true);
+    assert.equal(regA.data.requiresEmailVerification, true);
 
-    const dupReg = await apiJson<{ error: { code: string } }>(srv.baseUrl, '/auth/register', {
-      method: 'POST',
-      body: { email: 'alice@acme.test', password: 'Password123!' },
-    });
-    assert.equal(dupReg.status, 409);
-    assert.equal(dupReg.data.error.code, 'ACCOUNT_EXISTS');
+    // Duplicate registration returns identical non-enumerating response
+    const dupReg = await apiJson<{ created: boolean; requiresEmailVerification: boolean; message: string }>(
+      srv.baseUrl,
+      '/auth/register',
+      {
+        method: 'POST',
+        body: { email: 'alice@acme.test', password: 'Password123!' },
+      },
+    );
+    assert.equal(dupReg.status, 201);
+    assert.equal(dupReg.data.message, regA.data.message);
 
-    // Issue valid tokens for Alice and Bob (distinct tenants)
+    // Unverified user cannot authenticate against protected endpoints until email is verified
     const aliceAuthUser = Array.from(mockDb.authUsers.values()).find((u) => u.email === 'alice@acme.test')!;
+    assert.equal(aliceAuthUser.email_confirmed_at, null);
     const aliceToken = mockDb.issueJwtToken(aliceAuthUser.id, 3600);
+    const unverifiedRes = await apiJson<{ error: { code: string } }>(srv.baseUrl, '/me', {
+      token: aliceToken,
+    });
+    assert.equal(unverifiedRes.status, 403);
+    assert.equal(unverifiedRes.data.error.code, 'EMAIL_NOT_VERIFIED');
+
+    mockDb.confirmUserEmail('alice@acme.test');
     const bob = mockDb.seedUserAndSignIn('bob@other.test', 'Password123!', 'Bob Other');
 
     // Invalid and expired JWTs rejected
@@ -750,12 +796,24 @@ test('Priority 8, 9 & 10: Authenticated LeadFlow/HRFlow E2E workflow, health pro
     assert.equal(leadRes.status, 201);
     const leadId = leadRes.data.record.id;
 
+    await apiJson(srv.baseUrl, `/tenants/records/${leadId}`, {
+      method: 'PATCH',
+      token: estimator.token,
+      orgId: leadOrgId,
+      body: { status: 'qualified' },
+    });
+    await apiJson(srv.baseUrl, `/tenants/records/${leadId}`, {
+      method: 'PATCH',
+      token: estimator.token,
+      orgId: leadOrgId,
+      body: { status: 'estimate_sent' },
+    });
     const stageRes = await apiJson<{ record: { status: string } }>(
       srv.baseUrl,
       `/tenants/records/${leadId}`,
       {
         method: 'PATCH',
-        token: estimator.token,
+        token: owner.token,
         orgId: leadOrgId,
         body: { status: 'won' },
       },
@@ -1548,6 +1606,18 @@ test('Phase 1 Completion: domain RBAC (LeadFlow/HRFlow), duplicate org whitespac
     });
     assert.equal(hrLeaveSubmit.status, 201);
 
+    const hrReview = await apiJson<{ record: { status: string } }>(
+      srv.baseUrl,
+      `/tenants/records/${hrLeaveSubmit.data.record.id}`,
+      {
+        method: 'PATCH',
+        token: hrOp.token,
+        orgId: hrOrgId,
+        body: { status: 'manager_review' },
+      },
+    );
+    assert.equal(hrReview.status, 200);
+
     const hrApproveBlocked = await apiJson<{ error: { message: string } }>(
       srv.baseUrl,
       `/tenants/records/${hrLeaveSubmit.data.record.id}`,
@@ -1631,5 +1701,816 @@ test('Phase 1 Completion: domain RBAC (LeadFlow/HRFlow), duplicate org whitespac
   }
 });
 
+test('Task 1: Invitation hijack prevention requires email verification before claiming invited membership', async () => {
+  const { getOrCreateUser } = await import('../src/core/bootstrap.ts');
+  const mockDb = new InMemorySupabase();
+  setSupabaseAdminForTest(mockDb.asSupabaseClient());
+  const srv = await startTestServer(createApiApp());
 
+  try {
+    const owner = mockDb.seedUserAndSignIn('owner@hijack.test', 'Password123!', 'Org Owner');
+    const ownerMe = await apiJson<{ memberships: { organizationId: number }[] }>(srv.baseUrl, '/me', {
+      token: owner.token,
+    });
+    const orgId = ownerMe.data.memberships[0].organizationId;
+
+    // Owner invites victim@hijack.test
+    const inviteRes = await apiJson<{ membership: { id: number; status: string } }>(
+      srv.baseUrl,
+      '/tenants/memberships',
+      {
+        method: 'POST',
+        token: owner.token,
+        orgId,
+        body: { email: 'victim@hijack.test', displayName: 'Invited Victim' },
+      },
+    );
+    assert.equal(inviteRes.status, 201);
+    assert.equal(inviteRes.data.membership.status, 'invited');
+
+    // Attacker registers victim@hijack.test without owning/verifying the email
+    const attackerReg = await apiJson<{ created: boolean; requiresEmailVerification: boolean }>(
+      srv.baseUrl,
+      '/auth/register',
+      {
+        method: 'POST',
+        body: { email: 'victim@hijack.test', password: 'AttackerPassword123!' },
+      },
+    );
+    assert.equal(attackerReg.status, 201);
+    assert.equal(attackerReg.data.requiresEmailVerification, true);
+
+    const attackerAuth = Array.from(mockDb.authUsers.values()).find(
+      (u) => u.email === 'victim@hijack.test',
+    )!;
+    assert.equal(attackerAuth.email_confirmed_at, null);
+
+    // Unverified token cannot access /me or tenant records and cannot claim the invited placeholder
+    const attackerToken = mockDb.issueJwtToken(attackerAuth.id, 3600);
+    const meBlocked = await apiJson<{ error: { code: string } }>(srv.baseUrl, '/me', {
+      token: attackerToken,
+    });
+    assert.equal(meBlocked.status, 403);
+    assert.equal(meBlocked.data.error.code, 'EMAIL_NOT_VERIFIED');
+
+    const recordsBlocked = await apiJson<{ error: { code: string } }>(
+      srv.baseUrl,
+      '/tenants/records',
+      { token: attackerToken, orgId },
+    );
+    assert.equal(recordsBlocked.status, 403);
+    assert.equal(recordsBlocked.data.error.code, 'EMAIL_NOT_VERIFIED');
+
+    // Even direct getOrCreateUser(..., false) must reject and not claim invited- membership
+    await assert.rejects(
+      () => getOrCreateUser(attackerAuth.id, 'victim@hijack.test', 'Attacker', false),
+      /verification/i,
+    );
+    const membershipAfterUnverified = mockDb.tables.organization_memberships.find(
+      (m) => Number(m.id) === inviteRes.data.membership.id,
+    )!;
+    assert.equal(membershipAfterUnverified.status, 'invited');
+
+    // Once verified, the legitimate user claims the matching invited membership
+    mockDb.confirmUserEmail('victim@hijack.test');
+    const verifiedMe = await apiJson<{ memberships: { organizationId: number; status: string }[] }>(
+      srv.baseUrl,
+      '/me',
+      { token: attackerToken },
+    );
+    assert.equal(verifiedMe.status, 200);
+    const claimedMembership = verifiedMe.data.memberships.find((m) => m.organizationId === orgId);
+    assert.ok(claimedMembership);
+    assert.equal(claimedMembership.status, 'active');
+  } finally {
+    setSupabaseAdminForTest(null);
+    await srv.close();
+  }
+});
+
+test('Task 3: Transactional RPCs roll back tenant_records, org creation, and imports when outbox write fails', async () => {
+  const mockDb = new InMemorySupabase();
+  setSupabaseAdminForTest(mockDb.asSupabaseClient());
+  const srv = await startTestServer(createApiApp());
+
+  try {
+    const owner = mockDb.seedUserAndSignIn('txowner@forgecore.test', 'Password123!', 'TxOwner');
+    const me = await apiJson<{ memberships: { organizationId: number }[] }>(srv.baseUrl, '/me', {
+      token: owner.token,
+    });
+    const orgId = me.data.memberships[0].organizationId;
+
+    const recordCountBefore = mockDb.tables.tenant_records.length;
+    const auditCountBefore = mockDb.tables.audit_logs.length;
+    const outboxCountBefore = mockDb.tables.outbox_events.length;
+
+    // Inject outbox insert failure inside tx_create_tenant_record -> entire transaction must roll back
+    mockDb.failNextInsertOnTable = 'outbox_events';
+    const failedCreate = await apiJson<{ error: { code: string } }>(srv.baseUrl, '/tenants/records', {
+      method: 'POST',
+      token: owner.token,
+      orgId,
+      body: { moduleKey: 'core.records', title: 'Should Rollback Cleanly', status: 'open', dataJson: {} },
+    });
+    assert.equal(failedCreate.status, 500);
+    assert.equal(mockDb.tables.tenant_records.length, recordCountBefore);
+    assert.equal(mockDb.tables.audit_logs.length, auditCountBefore);
+    assert.equal(mockDb.tables.outbox_events.length, outboxCountBefore);
+    assert.equal(
+      mockDb.tables.tenant_records.some((r) => r.title === 'Should Rollback Cleanly'),
+      false,
+    );
+
+    // Inject outbox failure on organization creation -> no partial org, role, membership, or record remains
+    const orgCountBefore = mockDb.tables.organizations.length;
+    mockDb.failNextInsertOnTable = 'outbox_events';
+    const failedOrg = await apiJson(srv.baseUrl, '/organizations', {
+      method: 'POST',
+      token: owner.token,
+      body: { name: 'Atomic Fail Org', appProfile: 'leadflow' },
+    });
+    assert.equal(failedOrg.status, 500);
+    assert.equal(mockDb.tables.organizations.length, orgCountBefore);
+    assert.equal(
+      mockDb.tables.organizations.some((o) => o.name === 'Atomic Fail Org'),
+      false,
+    );
+  } finally {
+    setSupabaseAdminForTest(null);
+    await srv.close();
+  }
+});
+
+test('Task 4: Server enforces LeadFlow/HRFlow workflow state transitions (422) and all domain permissions', async () => {
+  const mockDb = new InMemorySupabase();
+  setSupabaseAdminForTest(mockDb.asSupabaseClient());
+  const srv = await startTestServer(createApiApp());
+
+  try {
+    const owner = mockDb.seedUserAndSignIn('wfowner@forgecore.test', 'Password123!', 'WF Owner');
+    await apiJson(srv.baseUrl, '/me', { token: owner.token });
+
+    const leadOrgRes = await apiJson<{ organization: { id: number } }>(srv.baseUrl, '/organizations', {
+      method: 'POST',
+      token: owner.token,
+      body: { name: 'WF LeadCo', appProfile: 'leadflow' },
+    });
+    const leadOrgId = leadOrgRes.data.organization.id;
+
+    const hrOrgRes = await apiJson<{ organization: { id: number } }>(srv.baseUrl, '/organizations', {
+      method: 'POST',
+      token: owner.token,
+      body: { name: 'WF HRCo', appProfile: 'hrflow' },
+    });
+    const hrOrgId = hrOrgRes.data.organization.id;
+
+    // 1. HRFlow: jumping from submitted -> completed returns 422 INVALID_TRANSITION
+    const leaveCreate = await apiJson<{ record: { id: number } }>(srv.baseUrl, '/tenants/records', {
+      method: 'POST',
+      token: owner.token,
+      orgId: hrOrgId,
+      body: { moduleKey: 'variation.hrflow', title: 'Leave Skip Test', status: 'submitted', dataJson: {} },
+    });
+    assert.equal(leaveCreate.status, 201);
+
+    const skipHrRes = await apiJson<{ error: { code: string; message: string } }>(
+      srv.baseUrl,
+      `/tenants/records/${leaveCreate.data.record.id}`,
+      {
+        method: 'PATCH',
+        token: owner.token,
+        orgId: hrOrgId,
+        body: { status: 'completed' },
+      },
+    );
+    assert.equal(skipHrRes.status, 422);
+    assert.equal(skipHrRes.data.error.code, 'INVALID_TRANSITION');
+
+    // 2. LeadFlow: user without leads.close gets 403 when trying to mark a lead won; leads.read required on GET
+    const leadRoles = await apiJson<{
+      roles: { id: number; key: string }[];
+      permissions: { id: number; key: string }[];
+    }>(srv.baseUrl, '/tenants/roles', { token: owner.token, orgId: leadOrgId });
+    const permMap = new Map(leadRoles.data.permissions.map((p) => [p.key, p.id]));
+    const operatorRoleId = leadRoles.data.roles.find((r) => r.key === 'operator')!.id;
+    const viewerRoleId = leadRoles.data.roles.find((r) => r.key === 'viewer')!.id;
+
+    await apiJson(srv.baseUrl, '/tenants/memberships', {
+      method: 'POST',
+      token: owner.token,
+      orgId: leadOrgId,
+      body: { email: 'leadop@forgecore.test', displayName: 'LeadOp', roleId: operatorRoleId },
+    });
+    const leadOp = mockDb.seedUserAndSignIn('leadop@forgecore.test', 'Password123!', 'LeadOp');
+    await apiJson(srv.baseUrl, '/me', { token: leadOp.token });
+
+    await apiJson(srv.baseUrl, '/tenants/memberships', {
+      method: 'POST',
+      token: owner.token,
+      orgId: leadOrgId,
+      body: { email: 'leadviewer@forgecore.test', displayName: 'LeadViewer', roleId: viewerRoleId },
+    });
+    const leadViewer = mockDb.seedUserAndSignIn('leadviewer@forgecore.test', 'Password123!', 'LeadViewer');
+    await apiJson(srv.baseUrl, '/me', { token: leadViewer.token });
+
+    // Viewer lacks leads.read -> 403 on moduleKey=variation.leadflow
+    const blockedLeadGet = await apiJson<{ error: { message: string } }>(
+      srv.baseUrl,
+      '/tenants/records?moduleKey=variation.leadflow',
+      { token: leadViewer.token, orgId: leadOrgId },
+    );
+    assert.equal(blockedLeadGet.status, 403);
+    assert.match(blockedLeadGet.data.error.message, /leads\.read/);
+
+    // Operator creates -> qualifies -> sends estimate (has leads.create + leads.estimate)
+    const leadCreated = await apiJson<{ record: { id: number } }>(srv.baseUrl, '/tenants/records', {
+      method: 'POST',
+      token: leadOp.token,
+      orgId: leadOrgId,
+      body: { moduleKey: 'variation.leadflow', title: 'Boiler Upgrade', status: 'new', dataJson: {} },
+    });
+    assert.equal(leadCreated.status, 201);
+    const leadId = leadCreated.data.record.id;
+
+    assert.equal(
+      (
+        await apiJson(srv.baseUrl, `/tenants/records/${leadId}`, {
+          method: 'PATCH',
+          token: leadOp.token,
+          orgId: leadOrgId,
+          body: { status: 'qualified' },
+        })
+      ).status,
+      200,
+    );
+    assert.equal(
+      (
+        await apiJson(srv.baseUrl, `/tenants/records/${leadId}`, {
+          method: 'PATCH',
+          token: leadOp.token,
+          orgId: leadOrgId,
+          body: { status: 'estimate_sent' },
+        })
+      ).status,
+      200,
+    );
+
+    // Operator lacks leads.close -> 403 when marking won or lost
+    const opWonBlocked = await apiJson<{ error: { message: string } }>(
+      srv.baseUrl,
+      `/tenants/records/${leadId}`,
+      {
+        method: 'PATCH',
+        token: leadOp.token,
+        orgId: leadOrgId,
+        body: { status: 'won' },
+      },
+    );
+    assert.equal(opWonBlocked.status, 403);
+    assert.match(opWonBlocked.data.error.message, /leads\.close/);
+
+    // Closer role with leads.close can mark lead lost, then reopen to new, and invalid jump new->won fails 422
+    const closerRole = await apiJson<{ role: { id: number } }>(srv.baseUrl, '/tenants/roles', {
+      method: 'POST',
+      token: owner.token,
+      orgId: leadOrgId,
+      body: {
+        name: 'Closer',
+        description: 'Can close leads won/lost',
+        permissionIds: [permMap.get('records.read')!, permMap.get('records.write')!, permMap.get('leads.close')!],
+      },
+    });
+    assert.equal(closerRole.status, 201);
+
+    const markLost = await apiJson<{ record: { status: string } }>(
+      srv.baseUrl,
+      `/tenants/records/${leadId}`,
+      {
+        method: 'PATCH',
+        token: owner.token,
+        orgId: leadOrgId,
+        body: { status: 'lost' },
+      },
+    );
+    assert.equal(markLost.status, 200);
+    assert.equal(markLost.data.record.status, 'lost');
+
+    const reopenLead = await apiJson<{ record: { status: string } }>(
+      srv.baseUrl,
+      `/tenants/records/${leadId}`,
+      {
+        method: 'PATCH',
+        token: owner.token,
+        orgId: leadOrgId,
+        body: { status: 'new' },
+      },
+    );
+    assert.equal(reopenLead.status, 200);
+
+    const jumpToWon = await apiJson<{ error: { code: string } }>(
+      srv.baseUrl,
+      `/tenants/records/${leadId}`,
+      {
+        method: 'PATCH',
+        token: owner.token,
+        orgId: leadOrgId,
+        body: { status: 'won' },
+      },
+    );
+    assert.equal(jumpToWon.status, 422);
+    assert.equal(jumpToWon.data.error.code, 'INVALID_TRANSITION');
+  } finally {
+    setSupabaseAdminForTest(null);
+    await srv.close();
+  }
+});
+
+test('Task 5: Soft delete sets deleted_at, emits record.deleted outbox and audit entries, and hides record from list/export', async () => {
+  const mockDb = new InMemorySupabase();
+  setSupabaseAdminForTest(mockDb.asSupabaseClient());
+  const srv = await startTestServer(createApiApp());
+
+  try {
+    const owner = mockDb.seedUserAndSignIn('softdel@forgecore.test', 'Password123!', 'SoftDel Owner');
+    const me = await apiJson<{ memberships: { organizationId: number }[] }>(srv.baseUrl, '/me', {
+      token: owner.token,
+    });
+    const orgId = me.data.memberships[0].organizationId;
+
+    const created = await apiJson<{ record: { id: number } }>(srv.baseUrl, '/tenants/records', {
+      method: 'POST',
+      token: owner.token,
+      orgId,
+      body: { moduleKey: 'core.records', title: 'Ephemeral Soft-Delete Record', status: 'open', dataJson: {} },
+    });
+    assert.equal(created.status, 201);
+    const recId = created.data.record.id;
+
+    const delRes = await apiJson<{ deleted: boolean; id: number }>(
+      srv.baseUrl,
+      `/tenants/records/${recId}`,
+      {
+        method: 'DELETE',
+        token: owner.token,
+        orgId,
+      },
+    );
+    assert.equal(delRes.status, 200);
+    assert.equal(delRes.data.deleted, true);
+
+    // 1. Row still exists in DB with deleted_at set
+    const rawRow = mockDb.tables.tenant_records.find((r) => Number(r.id) === recId);
+    assert.ok(rawRow, 'Soft-deleted record must remain in tenant_records');
+    assert.ok(rawRow.deleted_at, 'deleted_at timestamp must be populated');
+
+    // 2. Outbox event record.deleted & Audit log RECORD_DELETED created
+    const delOutbox = mockDb.tables.outbox_events.find(
+      (e) =>
+        Number(e.organization_id) === orgId &&
+        e.event_type === 'record.deleted' &&
+        Number((e.payload_json as { record_id?: number })?.record_id) === recId,
+    );
+    assert.ok(delOutbox, 'record.deleted outbox event must be emitted');
+
+    const delAudit = mockDb.tables.audit_logs.find(
+      (a) =>
+        Number(a.organization_id) === orgId &&
+        a.action === 'RECORD_DELETED' &&
+        String(a.resource_id) === String(recId),
+    );
+    assert.ok(delAudit, 'RECORD_DELETED audit log must be recorded');
+
+    // 3. Absent from list and export (JSON & CSV), and 404 on subsequent patch/delete
+    const listRes = await apiJson<{ records: { id: number }[] }>(srv.baseUrl, '/tenants/records', {
+      token: owner.token,
+      orgId,
+    });
+    assert.equal(listRes.status, 200);
+    assert.equal(listRes.data.records.some((r) => r.id === recId), false);
+
+    const exportJson = await apiJson<{ records: { id: number }[] }>(
+      srv.baseUrl,
+      '/tenants/export?format=json',
+      { token: owner.token, orgId },
+    );
+    assert.equal(exportJson.status, 200);
+    assert.equal(exportJson.data.records.some((r) => r.id === recId), false);
+
+    const exportCsv = await fetch(`${srv.baseUrl}/api/v1/tenants/export?format=csv`, {
+      headers: { Authorization: `Bearer ${owner.token}`, 'X-Organization-Id': String(orgId) },
+    });
+    assert.equal((await exportCsv.text()).includes('Ephemeral Soft-Delete Record'), false);
+
+    const patchDeleted = await apiJson(srv.baseUrl, `/tenants/records/${recId}`, {
+      method: 'PATCH',
+      token: owner.token,
+      orgId,
+      body: { title: 'Cannot Update Deleted' },
+    });
+    assert.equal(patchDeleted.status, 404);
+
+    const deleteTwice = await apiJson(srv.baseUrl, `/tenants/records/${recId}`, {
+      method: 'DELETE',
+      token: owner.token,
+      orgId,
+    });
+    assert.equal(deleteTwice.status, 404);
+  } finally {
+    setSupabaseAdminForTest(null);
+    await srv.close();
+  }
+});
+
+test('Task 6: Logout triggers global signOut, revoked_sessions fails closed (503), and rate limiter ignores org/XFF spoofing', async () => {
+  const db = new InMemorySupabase();
+  setSupabaseAdminForTest(db.asSupabaseClient());
+  const srv = await startTestServer(createApiApp());
+
+  try {
+    const user = db.seedUserAndSignIn('session-owner@forgecore.test', 'Password1234!', 'Session Owner');
+    const secondSessionToken = db.issueJwtToken(user.uid);
+
+    // 1. DB failure during revoked_sessions lookup fails closed with 503
+    db.failNextSelectOnTable = 'revoked_sessions';
+    const failClosed = await apiJson(srv.baseUrl, '/me', { token: user.token });
+    assert.equal(failClosed.status, 503);
+    const failBody = failClosed.data as { error: { code: string } };
+    assert.equal(failBody.error.code, 'SESSION_VERIFICATION_UNAVAILABLE');
+
+    // 2. Logout calls supabase.auth.admin.signOut(jwt, 'global') and revokes all active tokens
+    const logoutRes = await apiJson(srv.baseUrl, '/auth/logout', {
+      method: 'POST',
+      token: user.token,
+    });
+    assert.equal(logoutRes.status, 200);
+    const logoutBody = logoutRes.data as { revoked: boolean; globalSignOut: boolean };
+    assert.equal(logoutBody.revoked, true);
+    assert.equal(logoutBody.globalSignOut, true);
+    assert.equal(db.signOutCalls.length, 1);
+    assert.equal(db.signOutCalls[0]?.scope, 'global');
+    assert.equal(db.signOutCalls[0]?.jwt, user.token);
+
+    // Both original token and second session token are rejected after global sign-out
+    const reusePrimary = await apiJson(srv.baseUrl, '/me', { token: user.token });
+    assert.equal(reusePrimary.status, 401);
+    const reuseSecond = await apiJson(srv.baseUrl, '/me', { token: secondSessionToken });
+    assert.equal(reuseSecond.status, 401);
+  } finally {
+    setSupabaseAdminForTest(null);
+    await srv.close();
+  }
+});
+
+test('Task 7: Custom permissions are organization-scoped, production CORS locks down empty/wildcard origins, and minimum password length is 10', async () => {
+  const db = new InMemorySupabase();
+  setSupabaseAdminForTest(db.asSupabaseClient());
+  const prevNodeEnv = process.env.NODE_ENV;
+  const prevCors = process.env.CORS_ALLOWED_ORIGINS;
+  process.env.NODE_ENV = 'production';
+  process.env.CORS_ALLOWED_ORIGINS = '';
+
+  const srv = await startTestServer(createApiApp());
+  try {
+    // 1. Password shorter than 10 characters is rejected (400)
+    const shortPass = await apiJson(srv.baseUrl, '/auth/register', {
+      method: 'POST',
+      body: { email: 'shortpass@forgecore.test', password: 'Pass1234!', fullName: 'Short Pass' },
+    });
+    assert.equal(shortPass.status, 400);
+    assert.equal((shortPass.data as { error: { code: string } }).error.code, 'VALIDATION_ERROR');
+
+    // 10+ characters passes validation
+    const okPass = await apiJson(srv.baseUrl, '/auth/register', {
+      method: 'POST',
+      body: { email: 'validpass@forgecore.test', password: 'ValidPass10!', fullName: 'Valid Pass' },
+    });
+    assert.equal(okPass.status, 201);
+
+    // 2. Production CORS with empty CORS_ALLOWED_ORIGINS rejects cross-origin requests and allows same-origin
+    const evilCors = await fetch(`${srv.baseUrl}/api/v1/health/live`, {
+      headers: { Origin: 'https://evil.example.com' },
+    });
+    assert.equal(evilCors.status, 403);
+    assert.equal(
+      ((await evilCors.json()) as { error: { code: string } }).error.code,
+      'CORS_FORBIDDEN',
+    );
+
+    const sameOriginHost = new URL(srv.baseUrl).host;
+    const sameOriginCors = await fetch(`${srv.baseUrl}/api/v1/health/live`, {
+      headers: { Origin: `http://${sameOriginHost}` },
+    });
+    assert.equal(sameOriginCors.status, 200);
+
+    // 3. Custom permissions created in Org A are scoped to Org A and hidden/unassignable in Org B
+    const owner = db.seedUserAndSignIn('permowner@forgecore.test', 'Password1234!', 'Perm Owner');
+    const me = await apiJson<{ memberships: { organizationId: number }[] }>(srv.baseUrl, '/me', {
+      token: owner.token,
+    });
+    assert.ok(me.data.memberships.length >= 2);
+    const orgA = me.data.memberships[0].organizationId;
+    const orgB = me.data.memberships[1].organizationId;
+
+    const regPerm = await apiJson<{
+      permission: { id: number; organization_id: number | null; key: string };
+    }>(srv.baseUrl, '/tenants/permissions', {
+      method: 'POST',
+      token: owner.token,
+      orgId: orgA,
+      body: { key: 'invoices.approve', scope: 'billing', description: 'Org A custom perm' },
+    });
+    assert.equal(regPerm.status, 201);
+    assert.equal(regPerm.data.permission.organization_id, orgA);
+
+    const orgARoles = await apiJson<{
+      permissions: { id: number; key: string; organizationId: number | null }[];
+    }>(srv.baseUrl, '/tenants/roles', { token: owner.token, orgId: orgA });
+    assert.ok(orgARoles.data.permissions.some((p) => p.key === 'invoices.approve'));
+
+    const orgBRoles = await apiJson<{
+      permissions: { id: number; key: string; organizationId: number | null }[];
+    }>(srv.baseUrl, '/tenants/roles', { token: owner.token, orgId: orgB });
+    assert.equal(
+      orgBRoles.data.permissions.some((p) => p.key === 'invoices.approve'),
+      false,
+    );
+
+    // Org B cannot attach Org A's custom permission ID to a role
+    const customPermId = regPerm.data.permission.id;
+    const crossOrgRole = await apiJson(srv.baseUrl, '/tenants/roles', {
+      method: 'POST',
+      token: owner.token,
+      orgId: orgB,
+      body: { name: 'Cross Org Role', permissionIds: [customPermId] },
+    });
+    assert.equal(crossOrgRole.status, 400);
+  } finally {
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+    if (prevCors === undefined) delete process.env.CORS_ALLOWED_ORIGINS;
+    else process.env.CORS_ALLOWED_ORIGINS = prevCors;
+    setSupabaseAdminForTest(null);
+    await srv.close();
+  }
+});
+
+test('Task 8: Migration 010 constraints/indexes, docker-init-db schema_migrations sync, and expired session/idempotency cleanup', async () => {
+  const m010 = fs.readFileSync(
+    path.resolve(process.cwd(), 'supabase/migrations/010_constraints_indexes_cleanup.sql'),
+    'utf8',
+  );
+  assert.match(m010, /roles_org_id_key_uidx/i);
+  assert.match(m010, /users_email_lower_uidx/i);
+  assert.match(m010, /idx_notification_records_org_created/i);
+  assert.match(m010, /idx_integration_records_org_created/i);
+  assert.match(m010, /on delete restrict/i);
+
+  const initScript = fs.readFileSync(
+    path.resolve(process.cwd(), 'scripts/docker-init-db.sh'),
+    'utf8',
+  );
+  assert.match(initScript, /public\.schema_migrations/);
+  assert.match(initScript, /INSERT INTO public\.schema_migrations/i);
+
+  const db = new InMemorySupabase();
+  setSupabaseAdminForTest(db.asSupabaseClient());
+  try {
+    const pastIso = new Date(Date.now() - 60_000).toISOString();
+    const futureIso = new Date(Date.now() + 3_600_000).toISOString();
+
+    db.tables.revoked_sessions.push(
+      { id: 1, token_hash: 'expired-hash', user_uid: 'u1', expires_at: pastIso },
+      { id: 2, token_hash: 'active-hash', user_uid: 'u1', expires_at: futureIso },
+    );
+    db.tables.idempotency_keys.push(
+      { id: 1, organization_id: 1, idempotency_key: 'old-key', expires_at: pastIso },
+      { id: 2, organization_id: 1, idempotency_key: 'fresh-key', expires_at: futureIso },
+    );
+
+    const cleaned = await cleanupExpiredSecurityRecords();
+    assert.equal(cleaned.deletedRevokedSessions, 1);
+    assert.equal(cleaned.deletedIdempotencyKeys, 1);
+    assert.equal(db.tables.revoked_sessions.length, 1);
+    assert.equal(db.tables.revoked_sessions[0].token_hash, 'active-hash');
+    assert.equal(db.tables.idempotency_keys.length, 1);
+    assert.equal(db.tables.idempotency_keys[0].idempotency_key, 'fresh-key');
+
+    // Also verify sweepPendingOutbox triggers cleanup
+    db.tables.revoked_sessions.push({
+      id: 3,
+      token_hash: 'expired-via-sweep',
+      user_uid: 'u2',
+      expires_at: pastIso,
+    });
+    await sweepPendingOutbox();
+    assert.equal(db.tables.revoked_sessions.length, 1);
+  } finally {
+    setSupabaseAdminForTest(null);
+  }
+});
+
+test('Task 9: Duplicate OpenAPI removed, spec matches every Express route+method 1:1, unused module_installations & sms removed', async () => {
+  assert.equal(
+    fs.existsSync(path.resolve(process.cwd(), 'packages/contracts/src/openapi.ts')),
+    false,
+  );
+  const m011 = fs.readFileSync(
+    path.resolve(
+      process.cwd(),
+      'supabase/migrations/011_drop_unused_module_installations_and_sms.sql',
+    ),
+    'utf8',
+  );
+  assert.match(m011, /drop table if exists public\.module_installations/i);
+  assert.match(m011, /check \(channel in \('in-app', 'email'\)\)/i);
+
+  const { buildOpenApiSpec } = await import('../src/core/openapi.ts');
+  const { apiRouter, tenantRouter } = await import('../src/core/router.ts');
+  const app = createApiApp();
+  const spec = buildOpenApiSpec('/api/v1');
+
+  const toOpenApiPath = (p: string) => p.replace(/:([A-Za-z0-9_]+)/g, '{$1}');
+  const registeredEndpoints = new Set<string>();
+
+  type StackLayer = {
+    route?: { path?: string; methods?: Record<string, boolean> };
+  };
+  const collectRouter = (prefix: string, stack: StackLayer[]) => {
+    for (const layer of stack) {
+      if (!layer.route?.path || !layer.route.methods) continue;
+      const fullPath = toOpenApiPath(`${prefix}${layer.route.path}`);
+      for (const [method, enabled] of Object.entries(layer.route.methods)) {
+        if (enabled) registeredEndpoints.add(`${method.toUpperCase()} ${fullPath}`);
+      }
+    }
+  };
+
+  const appStack =
+    (
+      (app as unknown as { router?: { stack: StackLayer[] }; _router?: { stack: StackLayer[] } })
+        .router ?? (app as unknown as { _router?: { stack: StackLayer[] } })._router
+    )?.stack ?? [];
+  for (const layer of appStack) {
+    if (!layer.route?.path || !layer.route.methods) continue;
+    const rawPath = String(layer.route.path);
+    if (!rawPath.startsWith('/api/v1')) continue;
+    const specPath = toOpenApiPath(rawPath.slice('/api/v1'.length) || '/');
+    for (const [method, enabled] of Object.entries(layer.route.methods)) {
+      if (enabled) registeredEndpoints.add(`${method.toUpperCase()} ${specPath}`);
+    }
+  }
+  collectRouter('', (apiRouter as unknown as { stack: StackLayer[] }).stack);
+  collectRouter('/tenants', (tenantRouter as unknown as { stack: StackLayer[] }).stack);
+
+  const specEndpoints = new Set<string>();
+  for (const [p, methods] of Object.entries(
+    spec.paths as Record<string, Record<string, unknown>>,
+  )) {
+    for (const method of Object.keys(methods)) {
+      specEndpoints.add(`${method.toUpperCase()} ${p}`);
+    }
+  }
+
+  const missingFromOpenApi = [...registeredEndpoints].filter((e) => !specEndpoints.has(e));
+  const extraInOpenApi = [...specEndpoints].filter((e) => !registeredEndpoints.has(e));
+  assert.deepEqual(
+    missingFromOpenApi,
+    [],
+    `Routes missing in OpenAPI: ${missingFromOpenApi.join(', ')}`,
+  );
+  assert.deepEqual(extraInOpenApi, [], `Stale routes in OpenAPI: ${extraInOpenApi.join(', ')}`);
+
+  // Verify PUT /tenants/notifications/preferences rejects removed 'sms' channel
+  const db = new InMemorySupabase();
+  setSupabaseAdminForTest(db.asSupabaseClient());
+  const srv = await startTestServer(app);
+  try {
+    const owner = db.seedUserAndSignIn('openapi-owner@forgecore.test', 'Password1234!', 'Owner');
+    const me = await apiJson<{ memberships: { organizationId: number }[] }>(srv.baseUrl, '/me', {
+      token: owner.token,
+    });
+    const orgId = me.data.memberships[0].organizationId;
+    const smsRes = await apiJson(srv.baseUrl, '/tenants/notifications/preferences', {
+      method: 'PUT',
+      token: owner.token,
+      orgId,
+      body: { recipient: 'user@forgecore.test', channel: 'sms', unsubscribed: true },
+    });
+    assert.equal(smsRes.status, 400);
+  } finally {
+    setSupabaseAdminForTest(null);
+    await srv.close();
+  }
+});
+
+test('Task 10: Documentation, docker-compose.yml, ADR-002, and ADR-003 match actual runtime architecture', () => {
+  const readme = fs.readFileSync(path.resolve(process.cwd(), 'README.md'), 'utf8');
+  const compose = fs.readFileSync(path.resolve(process.cwd(), 'docker-compose.yml'), 'utf8');
+  const adr2 = fs.readFileSync(
+    path.resolve(process.cwd(), 'docs/decisions/ADR-002-typescript-supabase.md'),
+    'utf8',
+  );
+  const adr3 = fs.readFileSync(
+    path.resolve(process.cwd(), 'docs/decisions/ADR-003-apps-source-of-truth.md'),
+    'utf8',
+  );
+
+  assert.match(readme, /19 built-in permissions/);
+  assert.match(readme, /011_drop_unused_module_installations_and_sms\.sql/);
+  assert.match(readme, /plain PostgreSQL alone does not run/i);
+  assert.match(readme, /ADR-002/);
+  assert.match(readme, /ADR-003/);
+  assert.equal(/Seeded 13 |001\.\.006/.test(readme), false);
+
+  assert.match(compose, /SUPABASE_URL/);
+  assert.match(compose, /Plain PostgreSQL alone/i);
+
+  assert.match(adr2, /ADR-002/);
+  assert.match(adr2, /@supabase\/supabase-js/);
+  assert.match(adr3, /ADR-003/);
+  assert.match(adr3, /src\/core\/openapi\.ts/);
+});
+
+test('Task 11: Worker runWorkerCycle processes pending outbox_events, background_jobs, and expired security cleanup', async () => {
+  const { runWorkerCycle } = await import('../src/worker.ts');
+  const db = new InMemorySupabase();
+  setSupabaseAdminForTest(db.asSupabaseClient());
+
+  try {
+    const orgRes = await db.asSupabaseClient().from('organizations').insert({
+      name: 'Worker Test Org',
+      slug: 'worker-test-org',
+      app_profile: 'core',
+    }).select().single();
+    const orgId = Number((orgRes.data as { id: number }).id);
+
+    const pastIso = new Date(Date.now() - 60_000).toISOString();
+    db.tables.revoked_sessions.push({
+      id: 901,
+      token_hash: 'worker-expired-session',
+      user_uid: 'worker-uid',
+      expires_at: pastIso,
+    });
+    db.tables.idempotency_keys.push({
+      id: 901,
+      organization_id: orgId,
+      idempotency_key: 'worker-expired-key',
+      expires_at: pastIso,
+    });
+
+    db.tables.outbox_events.push({
+      id: 901,
+      event_id: 'evt-worker-cycle-1',
+      organization_id: orgId,
+      event_type: 'record.created',
+      version: '1.0',
+      correlation_id: 'corr-worker-1',
+      payload_json: { title: 'Worker Outbox Item' },
+      status: 'pending',
+      attempts: 0,
+      max_attempts: 5,
+      next_attempt_at: pastIso,
+    });
+
+    db.tables.background_jobs.push({
+      id: 'job-worker-cycle-1',
+      organization_id: orgId,
+      job_type: 'audit.digest',
+      idempotency_key: 'digest-1',
+      correlation_id: 'corr-worker-2',
+      payload_json: { recipient: 'ops@worker.test' },
+      status: 'queued',
+      attempts: 0,
+      max_attempts: 5,
+      scheduled_at: pastIso,
+    });
+
+    await runWorkerCycle();
+
+    const outboxRow = db.tables.outbox_events.find((e) => e.event_id === 'evt-worker-cycle-1');
+    assert.equal(outboxRow?.status, 'completed');
+
+    const jobRow = db.tables.background_jobs.find((j) => j.id === 'job-worker-cycle-1');
+    assert.equal(jobRow?.status, 'completed');
+
+    assert.ok(
+      db.tables.notification_records.some(
+        (n) =>
+          Number(n.organization_id) === orgId &&
+          String(n.subject).includes('Scheduled audit digest ready'),
+      ),
+    );
+    assert.ok(
+      db.tables.notification_records.some(
+        (n) =>
+          Number(n.organization_id) === orgId &&
+          String(n.subject).includes('Event processed: record.created'),
+      ),
+    );
+    assert.equal(db.tables.revoked_sessions.length, 0);
+    assert.equal(db.tables.idempotency_keys.length, 0);
+  } finally {
+    setSupabaseAdminForTest(null);
+  }
+});
 

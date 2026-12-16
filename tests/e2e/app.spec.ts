@@ -4,11 +4,15 @@ import path from 'node:path';
 import express from 'express';
 import { expect, test } from '@playwright/test';
 import { createApiApp } from '../../src/app-server.ts';
+import { setSupabaseAdminForTest } from '../../src/lib/supabase-admin.ts';
+import { InMemorySupabase } from '../helpers/mock-supabase.ts';
 
 let server: http.Server;
 let baseUrl = '';
+const mockDb = new InMemorySupabase();
 
 test.beforeAll(async () => {
+  setSupabaseAdminForTest(mockDb.asSupabaseClient());
   const app = createApiApp();
   const distDir = path.resolve(process.cwd(), 'dist');
   app.use(express.static(distDir));
@@ -23,6 +27,7 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async () => {
+  setSupabaseAdminForTest(null);
   if (server) {
     await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
   }
@@ -83,4 +88,95 @@ test.describe('ForgeCore Browser E2E, Responsive & Accessibility Journeys', () =
     const me = await request.get(`${baseUrl}/api/v1/me`);
     expect([401, 503]).toContain(me.status());
   });
+
+  test('authenticated user switches org, creates LeadFlow lead, advances stage, and views audit log', async ({
+    page,
+  }) => {
+    const seeded = mockDb.seedUserAndSignIn('e2e-owner@forgecore.test', 'Password1234!', 'E2E Owner');
+    const supabaseUser = {
+      id: seeded.uid,
+      aud: 'authenticated',
+      role: 'authenticated',
+      email: 'e2e-owner@forgecore.test',
+      email_confirmed_at: new Date().toISOString(),
+      user_metadata: { full_name: 'E2E Owner' },
+      app_metadata: { provider: 'email' },
+      created_at: new Date().toISOString(),
+    };
+
+    await page.route('**/api/v1/auth/config', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          configured: true,
+          supabaseUrl: baseUrl,
+          supabaseAnonKey: 'e2e-anon-key',
+        }),
+      });
+    });
+
+    await page.route('**/auth/v1/token*', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          access_token: seeded.token,
+          token_type: 'bearer',
+          expires_in: 3600,
+          expires_at: Math.floor(Date.now() / 1000) + 3600,
+          refresh_token: 'e2e-refresh-token',
+          user: supabaseUser,
+        }),
+      });
+    });
+
+    await page.route('**/auth/v1/user', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(supabaseUser),
+      });
+    });
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(baseUrl);
+
+    await page.locator('input[type="email"]').fill('e2e-owner@forgecore.test');
+    await page.locator('input[type="password"]').fill('Password1234!');
+    await page.getByRole('button', { name: 'Sign in to ForgeCore' }).click();
+
+    // Wait for workspace shell & org switcher after /api/v1/me loads memberships
+    const orgSwitcher = page.locator('#org-switcher');
+    await expect(orgSwitcher).toBeVisible();
+
+    // Switch to the LeadFlow Sandbox organization
+    const leadOrgValue = await orgSwitcher.evaluate((el) => {
+      const select = el as HTMLSelectElement;
+      const opt = Array.from(select.options).find((o) => /leadflow/i.test(o.text));
+      return opt?.value ?? '';
+    });
+    expect(leadOrgValue).not.toBe('');
+    await orgSwitcher.selectOption(leadOrgValue);
+
+    // Navigate to Variations & Records and create a LeadFlow lead
+    await page.getByRole('button', { name: 'Variations & Records' }).click();
+    await page.getByRole('button', { name: 'New Record' }).click();
+    await page.locator('#rec-mod').selectOption('variation.leadflow');
+    await page.locator('#rec-title').fill('E2E Furnace Replacement');
+    await page.getByRole('button', { name: 'Create Lead' }).click();
+
+    await expect(page.getByText('E2E Furnace Replacement').first()).toBeVisible();
+
+    // Advance stage from new -> qualified
+    const statusSelect = page.locator('select[aria-label="Status for E2E Furnace Replacement"]');
+    await statusSelect.selectOption('qualified');
+    await expect(statusSelect).toHaveValue('qualified');
+
+    // Navigate to Audit & Security and verify audit entries rendered
+    await page.getByRole('button', { name: 'Audit & Security' }).click();
+    await expect(page.getByText('RECORD_UPDATED').first()).toBeVisible();
+    await expect(page.getByText('RECORD_CREATED').first()).toBeVisible();
+  });
 });
+

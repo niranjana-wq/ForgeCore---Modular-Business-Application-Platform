@@ -175,7 +175,7 @@ export interface BackgroundJobEntry {
 export interface NotificationPreferenceEntry {
   id: number;
   recipient: string;
-  channel: 'in-app' | 'email' | 'sms';
+  channel: 'in-app' | 'email';
   unsubscribed: boolean;
   updatedAt: string;
 }
@@ -543,7 +543,7 @@ export class ForgeCoreClient {
 
   setNotificationPreference(payload: {
     recipient: string;
-    channel: 'in-app' | 'email' | 'sms';
+    channel: 'in-app' | 'email';
     unsubscribed: boolean;
   }) {
     return this.request<{ preference: NotificationPreferenceEntry }>(

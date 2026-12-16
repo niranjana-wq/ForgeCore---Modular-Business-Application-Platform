@@ -17,8 +17,12 @@ jobs:
             echo "ERROR: .env file must not be tracked in git"
             exit 1
           fi
-          if git grep -nE '(^|[^A-Za-z0-9_])(eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9|re_[A-Za-z0-9_]{20,})' -- ':!package-lock.json' ':!.github/workflows/ci.yml'; then
-            echo "ERROR: Potential hardcoded Supabase JWT or Resend API key detected"
+          if git grep -nE '(^|[^A-Za-z0-9_])(eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.[A-Za-z0-9_-]{10,}|re_[A-Za-z0-9_]{20,}|fc_live_[A-Za-z0-9_]{16,})' -- ':!package-lock.json' ':!.github/workflows/ci.yml' ':!tests/'; then
+            echo "ERROR: Potential hardcoded Supabase JWT, Resend API key, or live API key detected"
+            exit 1
+          fi
+          if git grep -nE '^(GMAIL_APP_PASSWORD|SMTP_PASS|FORGECORE_ENCRYPTION_KEY|FORGECORE_WEBHOOK_SECRET|SUPABASE_SERVICE_ROLE_KEY)=[^[:space:]#]+' -- ':!.env.example'; then
+            echo "ERROR: Potential non-empty credential assignment detected in tracked file"
             exit 1
           fi
       - uses: actions/setup-node@v4
@@ -26,7 +30,7 @@ jobs:
           node-version: '22'
           cache: 'npm'
       - run: npm ci
-      - run: npm audit --audit-level=critical
+      - run: npm audit --audit-level=high
 
   validate-and-live-db:
     runs-on: ubuntu-latest
@@ -57,6 +61,17 @@ jobs:
       - run: npm run build
       - run: npm test
       - run: npm run test:ui
+      - name: Verify database backup and restore scripts
+        run: |
+          if ! command -v pg_dump >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y postgresql-client
+          fi
+          mkdir -p /tmp/fc-backups
+          bash scripts/db-backup.sh "$DATABASE_URL" /tmp/fc-backups
+          BACKUP_FILE="$(ls -1t /tmp/fc-backups/*.dump | head -n 1)"
+          psql "postgresql://forgecore:forgecore_dev_password@localhost:5432/postgres" -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS forgecore_restore_test;" -c "CREATE DATABASE forgecore_restore_test;"
+          bash scripts/db-restore.sh "$BACKUP_FILE" "postgresql://forgecore:forgecore_dev_password@localhost:5432/forgecore_restore_test"
+          psql "postgresql://forgecore:forgecore_dev_password@localhost:5432/forgecore_restore_test" -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM public.organizations;"
       - name: Verify Playwright E2E tests
         run: |
           npx playwright install chromium

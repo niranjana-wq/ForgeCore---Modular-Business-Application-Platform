@@ -49,8 +49,8 @@ export const AccountSettingsView: React.FC<AccountSettingsViewProps> = ({
     e.preventDefault();
     setPasswordMessage(null);
     setPasswordError(null);
-    if (newPassword.length < 6) {
-      setPasswordError('Password must be at least 6 characters.');
+    if (newPassword.length < 10) {
+      setPasswordError('Password must be at least 10 characters.');
       return;
     }
     if (newPassword !== confirmPassword) {
@@ -152,10 +152,10 @@ export const AccountSettingsView: React.FC<AccountSettingsViewProps> = ({
               <Input
                 id="new-password"
                 type="password"
-                minLength={6}
+                minLength={10}
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
-                placeholder="Minimum 6 characters"
+                placeholder="Minimum 10 characters"
                 required
               />
             </div>
@@ -170,7 +170,7 @@ export const AccountSettingsView: React.FC<AccountSettingsViewProps> = ({
               <Input
                 id="confirm-password"
                 type="password"
-                minLength={6}
+                minLength={10}
                 value={confirmPassword}
                 onChange={(e) => setConfirmPassword(e.target.value)}
                 placeholder="Re-enter password"

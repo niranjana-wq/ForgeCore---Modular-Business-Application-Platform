@@ -21,7 +21,7 @@ export async function resolveInternalUser(
   try {
     const email = req.user.email;
     const displayName = req.user.name ?? email.split('@')[0];
-    const userRow = await getOrCreateUser(req.user.uid, email, displayName);
+    const userRow = await getOrCreateUser(req.user.uid, email, displayName, Boolean(req.user.emailVerified));
     req.internalUserId = userRow.id;
 
     await ensureStarterWorkspacesForUser({

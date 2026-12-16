@@ -28,7 +28,7 @@ export function buildOpenApiSpec(basePath = '/api/v1') {
           name: 'Idempotency-Key',
           in: 'header',
           required: false,
-          schema: { type: 'string', minLength: 8, maxLength: 128 },
+          schema: { type: 'string', minLength: 10, maxLength: 128 },
           description: 'Optional client idempotency key for safe retries on mutations',
         },
       },
@@ -74,6 +74,7 @@ export function buildOpenApiSpec(basePath = '/api/v1') {
           },
         },
       },
+      '/tenants/context': { get: { summary: 'Get active organization context, roles, and permissions' } },
       '/tenants/organization': { patch: { summary: 'Update organization settings and usage quotas' } },
       '/tenants/memberships': {
         get: { summary: 'List organization members and roles' },
@@ -120,6 +121,9 @@ export function buildOpenApiSpec(basePath = '/api/v1') {
         put: { summary: 'Update role permissions' },
         delete: { summary: 'Delete custom role' },
       },
+      '/tenants/permissions': {
+        post: { summary: 'Register organization-scoped custom permission' },
+      },
       '/tenants/modules': {
         get: { summary: 'List enabled/installed variation modules' },
         post: { summary: 'Create UI-defined custom variation module' },
@@ -141,7 +145,7 @@ export function buildOpenApiSpec(basePath = '/api/v1') {
       },
       '/tenants/outbox': { get: { summary: 'List transactional outbox events' } },
       '/tenants/outbox/dispatch': { post: { summary: 'Dispatch pending outbox events' } },
-      '/tenants/outbox/{eventId}/retry': { post: { summary: 'Retry failed or dead-letter outbox event' } },
+      '/tenants/outbox/{id}/retry': { post: { summary: 'Retry failed or dead-letter outbox event' } },
       '/tenants/jobs': {
         get: { summary: 'List durable background jobs for active organization' },
         post: { summary: 'Enqueue idempotent background job' },

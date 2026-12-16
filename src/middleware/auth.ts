@@ -6,6 +6,7 @@ export interface AuthenticatedUser {
   uid: string;
   email: string;
   name?: string;
+  emailVerified?: boolean;
 }
 
 export interface ApiKeyAuthContext {
@@ -30,6 +31,7 @@ export interface TenantContext {
 export interface AuthRequest extends Request {
   correlationId?: string;
   user?: AuthenticatedUser;
+  authToken?: string;
   authTokenHash?: string;
   internalUserId?: number;
   apiKeyAuth?: ApiKeyAuthContext;
@@ -158,13 +160,37 @@ export const requireAuth = async (
     }
 
     const tokenHash = hashApiKey(token);
-    const { data: revokedRow } = await supabase
-      .from('revoked_sessions')
-      .select('id')
-      .eq('token_hash', tokenHash)
-      .gt('expires_at', new Date().toISOString())
-      .maybeSingle()
-      .then((r) => r, () => ({ data: null }));
+    let revokedRow: { id?: unknown } | null = null;
+    try {
+      const { data, error: revokedErr } = await supabase
+        .from('revoked_sessions')
+        .select('id')
+        .eq('token_hash', tokenHash)
+        .gt('expires_at', new Date().toISOString())
+        .maybeSingle();
+      if (revokedErr) {
+        console.error('Session revocation check failed:', revokedErr);
+        sendApiError(
+          res,
+          503,
+          'SESSION_VERIFICATION_UNAVAILABLE',
+          'Unable to verify session revocation state.',
+          req.correlationId,
+        );
+        return;
+      }
+      revokedRow = data;
+    } catch (revokedExc) {
+      console.error('Session revocation check threw error:', revokedExc);
+      sendApiError(
+        res,
+        503,
+        'SESSION_VERIFICATION_UNAVAILABLE',
+        'Unable to verify session revocation state.',
+        req.correlationId,
+      );
+      return;
+    }
 
     if (revokedRow) {
       sendApiError(res, 401, 'TOKEN_REVOKED', 'Session token has been revoked.', req.correlationId);
@@ -177,6 +203,18 @@ export const requireAuth = async (
       return;
     }
 
+    const emailVerified = Boolean(data.user.email_confirmed_at || data.user.confirmed_at);
+    if (!emailVerified) {
+      sendApiError(
+        res,
+        403,
+        'EMAIL_NOT_VERIFIED',
+        'Email verification is required before accessing your workspace.',
+        req.correlationId,
+      );
+      return;
+    }
+
     const meta = data.user.user_metadata as Record<string, unknown> | undefined;
     const rawName =
       typeof meta?.full_name === 'string'
@@ -185,11 +223,13 @@ export const requireAuth = async (
           ? meta.name
           : undefined;
 
+    req.authToken = token;
     req.authTokenHash = tokenHash;
     req.user = {
       uid: data.user.id,
       email: data.user.email ?? `${data.user.id}@users.local`,
       name: rawName,
+      emailVerified: true,
     };
     next();
   } catch (error) {

@@ -80,10 +80,10 @@ export const VARIATION_CATALOG: VariationDescriptor[] = [
     domainSummary:
       'Independent HVAC & plumbing lead pipeline built on ForgeCore without modifying core.',
     recordNoun: 'Lead',
-    statuses: ['new', 'qualified', 'estimate_sent', 'won'],
+    statuses: ['new', 'qualified', 'estimate_sent', 'won', 'lost'],
     supportsPipelineBoard: true,
     boardLabel: 'Pipeline Board',
-    recommendedPermissions: ['leads.create', 'leads.assign'],
+    recommendedPermissions: ['leads.read', 'leads.create', 'leads.assign', 'leads.estimate', 'leads.close'],
     sampleTitlePlaceholder: 'Commercial rooftop HVAC retrofit — Oakridge',
     fields: [
       {
@@ -118,10 +118,10 @@ export const VARIATION_CATALOG: VariationDescriptor[] = [
     domainSummary:
       'Independent HR onboarding & leave approval module consuming ForgeCore tenancy and RBAC.',
     recordNoun: 'HR Request',
-    statuses: ['submitted', 'manager_review', 'approved', 'completed'],
+    statuses: ['submitted', 'manager_review', 'approved', 'rejected', 'completed'],
     supportsPipelineBoard: true,
     boardLabel: 'HR Operations Board',
-    recommendedPermissions: ['employees.read', 'leave.approve'],
+    recommendedPermissions: ['employees.read', 'employees.write', 'leave.request', 'leave.approve', 'attendance.record'],
     sampleTitlePlaceholder: 'Annual leave request — Priya M.',
     fields: [
       {

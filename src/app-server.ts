@@ -91,13 +91,17 @@ export function createApiApp() {
       );
       const runtimeOrigins = resolveRuntimeOrigins();
 
+      const explicitOrigins = config.corsOrigins.filter((o) => o !== '*');
+      const allowAllInDev =
+        !config.isProductionLike &&
+        (config.corsOrigins.length === 0 || config.corsOrigins.includes('*'));
+
       if (
         !origin ||
         sameOrigin ||
-        config.corsOrigins.length === 0 ||
-        config.corsOrigins.includes('*') ||
-        config.corsOrigins.includes(origin) ||
-        runtimeOrigins.includes(origin)
+        runtimeOrigins.includes(origin) ||
+        explicitOrigins.includes(origin) ||
+        allowAllInDev
       ) {
         callback(null, { origin: true, credentials: true });
         return;

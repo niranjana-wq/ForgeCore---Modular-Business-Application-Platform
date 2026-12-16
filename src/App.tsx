@@ -19,6 +19,12 @@ import {
   signUpWithEmail,
   updateAccountPassword,
 } from './lib/supabase.ts';
+import {
+  LOCALE_LABELS,
+  t,
+  type SupportedLocale,
+  type UiTranslationKey,
+} from './lib/i18n.ts';
 import type { TenantQuotas, VariationFieldSpec } from './apps/variations/registry.ts';
 import {
   forgeCoreClient,
@@ -53,14 +59,14 @@ import { AccountSettingsView } from './views/AccountSettingsView.tsx';
 
 type NavId = 'overview' | 'organizations' | 'access' | 'records' | 'outbox' | 'security' | 'account';
 
-const NAV_ITEMS: ShellNavItem[] = [
-  { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-  { id: 'organizations', label: 'Organizations', icon: Building2 },
-  { id: 'access', label: 'Roles & Permissions', icon: KeyRound },
-  { id: 'records', label: 'Variations & Records', icon: Layers },
-  { id: 'outbox', label: 'Outbox & Adapters', icon: Activity },
-  { id: 'security', label: 'Audit & Security', icon: ShieldCheck },
-  { id: 'account', label: 'Account Settings', icon: UserCog },
+const NAV_BASE: { id: NavId; labelKey: UiTranslationKey; icon: ShellNavItem['icon'] }[] = [
+  { id: 'overview', labelKey: 'nav.overview', icon: LayoutDashboard },
+  { id: 'organizations', labelKey: 'nav.organizations', icon: Building2 },
+  { id: 'access', labelKey: 'nav.access', icon: KeyRound },
+  { id: 'records', labelKey: 'nav.records', icon: Layers },
+  { id: 'outbox', labelKey: 'nav.outbox', icon: Activity },
+  { id: 'security', labelKey: 'nav.security', icon: ShieldCheck },
+  { id: 'account', labelKey: 'nav.account', icon: UserCog },
 ];
 
 export function App() {
@@ -78,6 +84,25 @@ export function App() {
     }
     return false;
   });
+
+  const [locale, setLocale] = useState<SupportedLocale>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = window.localStorage?.getItem('fc_locale');
+      if (saved === 'en-US' || saved === 'ta-IN') return saved;
+    }
+    return 'en-US';
+  });
+
+  const navItems = useMemo<ShellNavItem[]>(
+    () => NAV_BASE.map((item) => ({ id: item.id, label: t(locale, item.labelKey), icon: item.icon })),
+    [locale],
+  );
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      window.localStorage?.setItem('fc_locale', locale);
+    }
+  }, [locale]);
 
   const [activeNav, setActiveNav] = useState<NavId>('overview');
   const [memberships, setMemberships] = useState<MembershipSummary[]>([]);
@@ -674,7 +699,7 @@ export function App() {
 
   const handleSetNotificationPreference = async (payload: {
     recipient: string;
-    channel: 'in-app' | 'email' | 'sms';
+    channel: 'in-app' | 'email';
     unsubscribed: boolean;
   }) => {
     try {
@@ -823,13 +848,13 @@ export function App() {
     );
   }
 
-  const activeNavLabel = NAV_ITEMS.find((item) => item.id === activeNav)?.label ?? 'Overview';
+  const activeNavLabel = navItems.find((item) => item.id === activeNav)?.label ?? t(locale, 'nav.overview');
 
   return (
     <AppShell
       brandName="ForgeCore"
       sectionLabel={activeNavLabel}
-      navItems={NAV_ITEMS}
+      navItems={navItems}
       activeNavId={activeNav}
       onSelectNav={(id) => setActiveNav(id as NavId)}
       memberships={memberships}
@@ -838,12 +863,25 @@ export function App() {
       userEmail={authUser.email ?? authUser.id}
       darkMode={darkMode}
       onToggleDarkMode={() => setDarkMode((d) => !d)}
+      workspaceTenantLabel={t(locale, 'shell.workspaceTenant')}
       onSignOut={async () => {
         await forgeCoreClient.revokeCurrentSession().catch(() => undefined);
         await logOut();
       }}
       primaryAction={
         <div className="flex items-center gap-2">
+          <select
+            aria-label={t(locale, 'shell.language')}
+            value={locale}
+            onChange={(e) => setLocale(e.target.value as SupportedLocale)}
+            className="h-8 rounded-lg border border-[var(--fc-border)] bg-[var(--fc-surface)] px-2 text-xs font-medium text-[var(--fc-text)] outline-none"
+          >
+            {(Object.keys(LOCALE_LABELS) as SupportedLocale[]).map((code) => (
+              <option key={code} value={code}>
+                {LOCALE_LABELS[code]}
+              </option>
+            ))}
+          </select>
           <Button
             size="sm"
             variant="secondary"
@@ -851,7 +889,7 @@ export function App() {
             aria-label="Open notifications inbox"
           >
             <Bell className="h-3.5 w-3.5" />
-            <span>Inbox</span>
+            <span>{t(locale, 'shell.inbox')}</span>
             {notifications.length > 0 && (
               <span className="font-mono text-[11px] text-[var(--fc-muted)] tabular-nums">
                 ({notifications.length})
@@ -865,7 +903,7 @@ export function App() {
             onClick={() => (activeOrgId ? loadTenantBundle(activeOrgId) : loadAuthenticatedContext())}
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loadingTenant ? 'animate-spin' : ''}`} />
-            Refresh
+            {t(locale, 'shell.refresh')}
           </Button>
         </div>
       }

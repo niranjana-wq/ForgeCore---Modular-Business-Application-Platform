@@ -26,14 +26,8 @@ export function createRateLimiter(options: RateLimitOptions) {
   sweep.unref();
 
   return (req: AuthRequest, res: Response, next: NextFunction): void => {
-    const forwarded = req.headers['x-forwarded-for'];
-    const clientIp =
-      (typeof forwarded === 'string' ? forwarded.split(',')[0]?.trim() : req.ip) || 'unknown';
-    const orgHeader =
-      typeof req.headers['x-organization-id'] === 'string'
-        ? req.headers['x-organization-id'].trim()
-        : '';
-    const key = `${options.keyPrefix}:${clientIp}:${orgHeader}`;
+    const clientIp = req.ip || req.socket?.remoteAddress || 'unknown';
+    const key = `${options.keyPrefix}:${clientIp}`;
     const now = Date.now();
 
     let entry = buckets.get(key);

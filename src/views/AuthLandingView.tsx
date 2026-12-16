@@ -281,10 +281,10 @@ export const AuthLandingView: React.FC<AuthLandingViewProps> = ({
                     <input
                       type="password"
                       required
-                      minLength={6}
+                      minLength={10}
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
-                      placeholder="Minimum 6 characters"
+                      placeholder="Minimum 10 characters"
                       className="w-full rounded-lg border border-[var(--fc-border-strong)] bg-[var(--fc-bg)] py-2 pl-9 pr-3 text-sm text-[var(--fc-text)] outline-none focus:border-[var(--fc-primary)]"
                     />
                   </div>

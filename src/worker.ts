@@ -1,7 +1,10 @@
 import 'dotenv/config';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { createStructuredLogger, loadRuntimeConfig } from './core/config.ts';
 import { getSupabaseAdmin, isSupabaseServerConfigured } from './lib/supabase-admin.ts';
 import {
+  cleanupExpiredSecurityRecords,
   dispatchOutboxForOrganization,
   processBackgroundJobsForOrganization,
 } from './core/outbox.ts';
@@ -10,11 +13,13 @@ const config = loadRuntimeConfig();
 const logger = createStructuredLogger('forgecore-worker', config.LOG_LEVEL);
 let running = true;
 
-async function runWorkerCycle() {
+export async function runWorkerCycle() {
   if (!isSupabaseServerConfigured()) {
     logger.debug('Worker idle: Supabase server credentials not configured.');
     return;
   }
+
+  await cleanupExpiredSecurityRecords().catch(() => undefined);
 
   const supabase = getSupabaseAdmin();
 
@@ -78,7 +83,7 @@ async function runWorkerCycle() {
   }
 }
 
-async function startWorker() {
+export async function startWorker() {
   logger.info('ForgeCore background worker starting', {
     workerId: config.WORKER_ID,
     pollIntervalMs: config.WORKER_POLL_INTERVAL_MS,
@@ -119,9 +124,17 @@ async function startWorker() {
   logger.info('ForgeCore background worker stopped cleanly');
 }
 
-startWorker().catch((err) => {
-  logger.error('Fatal worker error', {
-    error: err instanceof Error ? err.message : String(err),
+const isMainModule =
+  typeof process !== 'undefined' &&
+  Array.isArray(process.argv) &&
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isMainModule) {
+  startWorker().catch((err) => {
+    logger.error('Fatal worker error', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    process.exit(1);
   });
-  process.exit(1);
-});
+}

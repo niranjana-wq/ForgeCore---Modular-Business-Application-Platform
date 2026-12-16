@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
+import { LEADFLOW_PERMISSIONS } from '../../apps/leadflow/src/index.ts';
+import { HRFLOW_PERMISSIONS } from '../../apps/hrflow/src/index.ts';
 import { getServiceKeyRoleWarning, getSupabaseAdmin } from '../lib/supabase-admin.ts';
-import { recordAuditEvent } from './audit.ts';
 
 export const CORE_PERMISSIONS = [
   { key: 'orgs.manage', scope: 'core', description: 'Update organization settings and module toggles' },
@@ -12,10 +13,8 @@ export const CORE_PERMISSIONS = [
   { key: 'records.write', scope: 'core', description: 'Create, update, and delete tenant records' },
   { key: 'integrations.manage', scope: 'core', description: 'Configure and run external integration adapters' },
   { key: 'notifications.send', scope: 'core', description: 'Dispatch notifications via configured channels' },
-  { key: 'leads.create', scope: 'leadflow', description: 'Create new prospect leads' },
-  { key: 'leads.assign', scope: 'leadflow', description: 'Assign leads to sales representatives' },
-  { key: 'employees.read', scope: 'hrflow', description: 'View employee directory records' },
-  { key: 'leave.approve', scope: 'hrflow', description: 'Approve or reject employee leave requests' },
+  ...LEADFLOW_PERMISSIONS.map((p) => ({ key: p.key, scope: p.scope, description: p.description })),
+  ...HRFLOW_PERMISSIONS.map((p) => ({ key: p.key, scope: p.scope, description: p.description })),
 ];
 
 export const DEFAULT_VARIATION_MODULES = [
@@ -26,17 +25,44 @@ export const DEFAULT_VARIATION_MODULES = [
 
 export async function ensurePermissionCatalog(): Promise<void> {
   const supabase = getSupabaseAdmin();
-  const { error } = await supabase
+  const { data: existingRows, error: selectErr } = await supabase
     .from('permissions')
-    .upsert(CORE_PERMISSIONS, { onConflict: 'key', ignoreDuplicates: true });
+    .select('key')
+    .is('organization_id', null);
 
-  if (error) {
-    console.error('Permission catalog seed failed:', error.code, error.message);
+  if (selectErr) {
+    console.error('Permission catalog lookup failed:', selectErr.code, selectErr.message);
     throw new Error('Failed to initialize permission catalog.');
+  }
+
+  const existingKeys = new Set((existingRows ?? []).map((r) => String(r.key)));
+  const missing = CORE_PERMISSIONS.filter((p) => !existingKeys.has(p.key)).map((p) => ({
+    ...p,
+    organization_id: null,
+  }));
+
+  if (missing.length > 0) {
+    const { error } = await supabase.from('permissions').insert(missing);
+    if (error && error.code !== '23505') {
+      console.error('Permission catalog seed failed:', error.code, error.message);
+      throw new Error('Failed to initialize permission catalog.');
+    }
   }
 }
 
-export async function getOrCreateUser(uid: string, email: string, displayName: string) {
+export async function getOrCreateUser(
+  uid: string,
+  email: string,
+  displayName: string,
+  emailVerified = false,
+) {
+  if (!emailVerified) {
+    const err = new Error('Email verification is required before activating user account.') as Error & {
+      statusCode?: number;
+    };
+    err.statusCode = 403;
+    throw err;
+  }
   const keyWarning = getServiceKeyRoleWarning();
   if (keyWarning) {
     console.error('Supabase key configuration issue:', keyWarning);
@@ -72,12 +98,14 @@ export async function getOrCreateUser(uid: string, email: string, displayName: s
         .eq('id', existingByUid.id);
     }
 
-    // Activate any pending invitations matching this user
-    await supabase
-      .from('organization_memberships')
-      .update({ status: 'active' })
-      .eq('user_id', existingByUid.id)
-      .eq('status', 'invited');
+    if (emailVerified) {
+      // Activate any pending invitations matching this verified user
+      await supabase
+        .from('organization_memberships')
+        .update({ status: 'active' })
+        .eq('user_id', existingByUid.id)
+        .eq('status', 'invited');
+    }
 
     return {
       id: Number(existingByUid.id),
@@ -88,7 +116,7 @@ export async function getOrCreateUser(uid: string, email: string, displayName: s
     };
   }
 
-  if (!uidErr) {
+  if (!uidErr && emailVerified) {
     const { data: invitedRow } = await supabase
       .from('users')
       .select('*')
@@ -96,7 +124,7 @@ export async function getOrCreateUser(uid: string, email: string, displayName: s
       .like('uid', 'invited-%')
       .maybeSingle();
 
-    if (invitedRow) {
+    if (invitedRow && String(invitedRow.email).trim().toLowerCase() === normalizedEmail) {
       const { data: claimed, error: claimErr } = await supabase
         .from('users')
         .update({
@@ -184,198 +212,54 @@ export async function getOrCreateUser(uid: string, email: string, displayName: s
   throw new Error(`Database user sync failed (${code}): ${msg}`);
 }
 
-export async function seedOrganizationDefaults(params: {
-  orgId: number;
+export async function createOrganizationTransaction(params: {
+  name: string;
+  slug: string;
+  appProfile: string;
+  settingsJson: Record<string, unknown>;
   ownerUserId: number;
   ownerEmail: string;
   ownerUid: string;
-  appProfile: string;
   correlationId: string;
-}): Promise<number> {
+}): Promise<{
+  organization: { id: number; name: string; slug: string; appProfile: string };
+  membershipId: number;
+}> {
   const supabase = getSupabaseAdmin();
-  await ensurePermissionCatalog();
+  const { data, error } = await supabase.rpc('tx_create_organization_with_defaults', {
+    p_name: params.name,
+    p_slug: params.slug,
+    p_app_profile: params.appProfile,
+    p_settings_json: params.settingsJson,
+    p_owner_user_id: params.ownerUserId,
+    p_owner_email: params.ownerEmail,
+    p_owner_uid: params.ownerUid,
+    p_correlation_id: params.correlationId,
+    p_event_id: crypto.randomUUID(),
+    p_permissions: CORE_PERMISSIONS,
+  });
 
-  const { data: allPerms, error: permErr } = await supabase.from('permissions').select('*');
-  if (permErr) throw new Error('Failed to load permission catalog.');
-
-  const { data: ownerRole, error: r1Err } = await supabase
-    .from('roles')
-    .insert({
-      organization_id: params.orgId,
-      key: 'owner',
-      name: 'Organization Owner',
-      description: 'Full administrative control over organization, RBAC, and modules',
-    })
-    .select()
-    .single();
-  if (r1Err || !ownerRole) throw new Error('Failed to create owner role.');
-
-  const { data: operatorRole } = await supabase
-    .from('roles')
-    .insert({
-      organization_id: params.orgId,
-      key: 'operator',
-      name: 'Operator',
-      description: 'Read/write tenant records and inspect audit & notifications',
-    })
-    .select()
-    .single();
-
-  const { data: viewerRole } = await supabase
-    .from('roles')
-    .insert({
-      organization_id: params.orgId,
-      key: 'viewer',
-      name: 'Viewer',
-      description: 'Read-only access to tenant records',
-    })
-    .select()
-    .single();
-
-  const permsList = allPerms ?? [];
-  if (permsList.length > 0) {
-    await supabase.from('role_permissions').insert(
-      permsList.map((p) => ({
-        role_id: ownerRole.id,
-        permission_id: p.id,
-      })),
-    );
-
-    if (operatorRole) {
-      const operatorKeys = new Set([
-        'records.read',
-        'records.write',
-        'audit.read',
-        'notifications.send',
-        'leads.create',
-        'employees.read',
-      ]);
-      const opPerms = permsList.filter((p) => operatorKeys.has(String(p.key)));
-      if (opPerms.length > 0) {
-        await supabase.from('role_permissions').insert(
-          opPerms.map((p) => ({
-            role_id: operatorRole.id,
-            permission_id: p.id,
-          })),
-        );
-      }
-    }
-
-    if (viewerRole) {
-      const vwPerms = permsList.filter((p) => String(p.key) === 'records.read');
-      if (vwPerms.length > 0) {
-        await supabase.from('role_permissions').insert(
-          vwPerms.map((p) => ({
-            role_id: viewerRole.id,
-            permission_id: p.id,
-          })),
-        );
-      }
-    }
+  if (error) {
+    const err = new Error(error.message || 'Organization transaction failed.') as Error & { code?: string };
+    err.code = error.code;
+    throw err;
   }
 
-  const { data: membership, error: memErr } = await supabase
-    .from('organization_memberships')
-    .insert({
-      organization_id: params.orgId,
-      user_id: params.ownerUserId,
-      status: 'active',
-    })
-    .select()
-    .single();
-  if (memErr || !membership) throw new Error('Failed to create owner membership.');
+  const payload = (data ?? {}) as { organization?: Record<string, unknown>; membership_id?: number };
+  const orgRow = payload.organization;
+  if (!orgRow || !orgRow.id) {
+    throw new Error('Organization transaction returned no organization row.');
+  }
 
-  await supabase.from('membership_roles').insert({
-    membership_id: membership.id,
-    role_id: ownerRole.id,
-  });
-
-  await supabase.from('tenant_modules').insert(
-    DEFAULT_VARIATION_MODULES.map((mod) => ({
-      organization_id: params.orgId,
-      module_key: mod.moduleKey,
-      enabled:
-        mod.moduleKey === 'core.records' ||
-        (params.appProfile === 'leadflow' && mod.moduleKey === 'variation.leadflow') ||
-        (params.appProfile === 'hrflow' && mod.moduleKey === 'variation.hrflow'),
-      config_json: mod.configJson,
-    })),
-  );
-
-  const { data: starterRecord } = await supabase
-    .from('tenant_records')
-    .insert({
-      organization_id: params.orgId,
-      module_key:
-        params.appProfile === 'leadflow'
-          ? 'variation.leadflow'
-          : params.appProfile === 'hrflow'
-            ? 'variation.hrflow'
-            : 'core.records',
-      title:
-        params.appProfile === 'leadflow'
-          ? 'HVAC Estimate — Northside Plaza'
-          : params.appProfile === 'hrflow'
-            ? 'Employee Onboarding — Engineering'
-            : 'Baseline Tenant Record',
-      status: 'active',
-      data_json: {
-        template: params.appProfile,
-        owner: params.ownerEmail,
-      },
-      created_by_uid: params.ownerUid,
-    })
-    .select()
-    .single();
-
-  await supabase.from('outbox_events').insert({
-    event_id: crypto.randomUUID(),
-    organization_id: params.orgId,
-    event_type: 'organization.provisioned',
-    version: '1.0',
-    correlation_id: params.correlationId,
-    payload_json: {
-      organization_id: params.orgId,
-      app_profile: params.appProfile,
-      starter_record_id: starterRecord?.id ?? null,
+  return {
+    organization: {
+      id: Number(orgRow.id),
+      name: String(orgRow.name),
+      slug: String(orgRow.slug),
+      appProfile: String(orgRow.app_profile),
     },
-    status: 'completed',
-    attempts: 1,
-    processed_at: new Date().toISOString(),
-  });
-
-  await supabase.from('notification_records').insert({
-    organization_id: params.orgId,
-    channel: 'in-app',
-    recipient: params.ownerEmail,
-    subject: 'Workspace Foundation Provisioned',
-    body: `Tenant workspace initialized with ${params.appProfile} profile and RBAC defaults.`,
-    status: 'delivered',
-    correlation_id: params.correlationId,
-  });
-
-  await supabase.from('integration_records').insert({
-    organization_id: params.orgId,
-    adapter_key: 'webhook.outbound',
-    endpoint: 'https://events.example.internal/forgecore-hook',
-    status: 'configured',
-    attempts: 0,
-    last_outcome: 'Adapter registered; ready for outbox dispatch.',
-    correlation_id: params.correlationId,
-  });
-
-  await recordAuditEvent({
-    organizationId: params.orgId,
-    actorUserId: params.ownerUserId,
-    actorEmail: params.ownerEmail,
-    action: 'ORGANIZATION_CREATED',
-    resourceType: 'organization',
-    resourceId: String(params.orgId),
-    correlationId: params.correlationId,
-    metadata: { app_profile: params.appProfile },
-  });
-
-  return Number(membership.id);
+    membershipId: Number(payload.membership_id ?? 0),
+  };
 }
 
 export async function ensureStarterWorkspacesForUser(params: {
@@ -395,45 +279,25 @@ export async function ensureStarterWorkspacesForUser(params: {
 
   const shortUid = params.uid.slice(0, 6).toLowerCase();
 
-  const { data: coreOrg, error: coreErr } = await supabase
-    .from('organizations')
-    .insert({
-      name: 'ForgeCore Base Workspace',
-      slug: `core-${shortUid}-${Date.now()}`,
-      app_profile: 'core',
-      settings_json: { environment: 'foundation', isolation: 'strict' },
-    })
-    .select()
-    .single();
-  if (coreErr || !coreOrg) throw new Error('Failed to create starter workspace.');
-
-  await seedOrganizationDefaults({
-    orgId: Number(coreOrg.id),
+  await createOrganizationTransaction({
+    name: 'ForgeCore Base Workspace',
+    slug: `core-${shortUid}-${Date.now()}`,
+    appProfile: 'core',
+    settingsJson: { environment: 'foundation', isolation: 'strict' },
     ownerUserId: params.userId,
     ownerEmail: params.email,
     ownerUid: params.uid,
-    appProfile: 'core',
     correlationId: params.correlationId,
   });
 
-  const { data: leadOrg, error: leadErr } = await supabase
-    .from('organizations')
-    .insert({
-      name: 'LeadFlow Sandbox Tenant',
-      slug: `leadflow-${shortUid}-${Date.now() + 1}`,
-      app_profile: 'leadflow',
-      settings_json: { environment: 'variation-demo', domain: 'HVAC & Plumbing Leads' },
-    })
-    .select()
-    .single();
-  if (leadErr || !leadOrg) throw new Error('Failed to create sandbox tenant.');
-
-  await seedOrganizationDefaults({
-    orgId: Number(leadOrg.id),
+  await createOrganizationTransaction({
+    name: 'LeadFlow Sandbox Tenant',
+    slug: `leadflow-${shortUid}-${Date.now() + 1}`,
+    appProfile: 'leadflow',
+    settingsJson: { environment: 'variation-demo', domain: 'HVAC & Plumbing Leads' },
     ownerUserId: params.userId,
     ownerEmail: params.email,
     ownerUid: params.uid,
-    appProfile: 'leadflow',
     correlationId: params.correlationId,
   });
 }
