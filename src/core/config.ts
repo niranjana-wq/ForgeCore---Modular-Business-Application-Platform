@@ -1,3 +1,4 @@
+import os from 'node:os';
 import { z } from 'zod';
 
 export type RuntimeEnv = 'development' | 'test' | 'staging' | 'production';
@@ -26,16 +27,22 @@ const EnvSchema = z.object({
   SMTP_SECURE: z.string().default(''),
   SMTP_USER: z.string().default(''),
   SMTP_PASS: z.string().default(''),
-  WORKER_ID: z.string().default('worker-local-1'),
-  WORKER_POLL_INTERVAL_MS: z.coerce.number().int().min(500).max(60000).default(5000),
+  WORKER_ID: z.string().default(''),
+  WORKER_POLL_INTERVAL_MS: z.coerce.number().int().min(100).max(60000).default(5000),
   WORKER_LEASE_SECONDS: z.coerce.number().int().min(5).max(3600).default(30),
   WORKER_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(20).default(5),
+  WORKER_STALE_AFTER_SECONDS: z.coerce.number().int().min(10).max(3600).default(90),
+  ENABLE_IN_PROCESS_OUTBOX_SWEEP: z.string().default('true'),
+  RATE_LIMIT_STORE: z.enum(['auto', 'memory', 'database']).default('auto'),
+  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: z.string().default(''),
+  OTEL_SERVICE_NAME: z.string().default('forgecore-platform'),
 });
 
 export type ForgeCoreConfig = z.infer<typeof EnvSchema> & {
   corsOrigins: string[];
   isProductionLike: boolean;
   webhookSecret: string;
+  inProcessOutboxSweepEnabled: boolean;
 };
 
 export function loadRuntimeConfig(
@@ -56,11 +63,18 @@ export function loadRuntimeConfig(
     'forgecore-dev-signing'
   ).trim();
 
+  const workerId = data.WORKER_ID.trim() || `worker-${os.hostname()}-${process.pid}`;
+  const inProcessOutboxSweepEnabled = !['false', '0', 'no'].includes(
+    data.ENABLE_IN_PROCESS_OUTBOX_SWEEP.trim().toLowerCase(),
+  );
+
   return {
     ...data,
+    WORKER_ID: workerId,
     corsOrigins,
     isProductionLike,
     webhookSecret,
+    inProcessOutboxSweepEnabled,
   };
 }
 

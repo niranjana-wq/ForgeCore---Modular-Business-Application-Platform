@@ -12,7 +12,7 @@ export interface MockAuthUserRecord {
 }
 
 interface Filter {
-  type: 'eq' | 'neq' | 'in' | 'is' | 'like' | 'ilike' | 'gt' | 'lte' | 'or';
+  type: 'eq' | 'neq' | 'in' | 'is' | 'like' | 'ilike' | 'gt' | 'gte' | 'lt' | 'lte' | 'or';
   col: string;
   val: unknown;
 }
@@ -38,6 +38,8 @@ export class InMemorySupabase {
     notification_preferences: [],
     idempotency_keys: [],
     revoked_sessions: [],
+    worker_nodes: [],
+    rate_limit_buckets: [],
   };
 
   private sequences: Record<string, number> = {};
@@ -810,6 +812,192 @@ export class InMemorySupabase {
         };
       }
 
+      if (fnName === 'tx_claim_background_jobs') {
+        const workerId = String(params.p_worker_id);
+        const limit = Math.max(1, Math.min(Number(params.p_limit ?? 20), 100));
+        const leaseSeconds = Math.max(5, Number(params.p_lease_seconds ?? 30));
+        const orgFilter =
+          params.p_organization_id != null ? Number(params.p_organization_id) : null;
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+        const leaseExpiresAt = new Date(nowMs + leaseSeconds * 1000).toISOString();
+
+        const eligible = this.tables.background_jobs
+          .filter((j) => {
+            if (orgFilter !== null && Number(j.organization_id) !== orgFilter) return false;
+            const st = String(j.status);
+            if (st === 'queued' || st === 'failed') {
+              if (!j.scheduled_at) return true;
+              const schedMs = Date.parse(String(j.scheduled_at));
+              return Number.isNaN(schedMs) || schedMs <= nowMs;
+            }
+            if (st === 'running') {
+              if (!j.lease_expires_at) return false;
+              const expMs = Date.parse(String(j.lease_expires_at));
+              return !Number.isNaN(expMs) && expMs <= nowMs;
+            }
+            return false;
+          })
+          .sort((a, b) => {
+            const sa = Date.parse(String(a.scheduled_at ?? a.created_at ?? 0));
+            const sb = Date.parse(String(b.scheduled_at ?? b.created_at ?? 0));
+            if (sa !== sb) return sa - sb;
+            return Date.parse(String(a.created_at ?? 0)) - Date.parse(String(b.created_at ?? 0));
+          })
+          .slice(0, limit);
+
+        const claimed: Row[] = [];
+        for (const job of eligible) {
+          job.status = 'running';
+          job.attempts = Number(job.attempts ?? 0) + 1;
+          job.lease_owner = workerId;
+          job.lease_expires_at = leaseExpiresAt;
+          job.heartbeat_at = nowIso;
+          claimed.push({ ...job });
+        }
+
+        return { data: claimed, error: null };
+      }
+
+      if (fnName === 'tx_claim_outbox_events') {
+        const limit = Math.max(1, Math.min(Number(params.p_limit ?? 50), 200));
+        const leaseSeconds = Math.max(5, Number(params.p_lease_seconds ?? 30));
+        const orgFilter =
+          params.p_organization_id != null ? Number(params.p_organization_id) : null;
+        const nowMs = Date.now();
+        const leaseExpiresAt = new Date(nowMs + leaseSeconds * 1000).toISOString();
+
+        const eligible = this.tables.outbox_events
+          .filter((e) => {
+            if (orgFilter !== null && Number(e.organization_id) !== orgFilter) return false;
+            const st = String(e.status);
+            if (st === 'pending' || st === 'failed') {
+              if (!e.next_attempt_at) return true;
+              const nextMs = Date.parse(String(e.next_attempt_at));
+              return Number.isNaN(nextMs) || nextMs <= nowMs;
+            }
+            if (st === 'processing') {
+              if (!e.next_attempt_at) return false;
+              const expMs = Date.parse(String(e.next_attempt_at));
+              return !Number.isNaN(expMs) && expMs <= nowMs;
+            }
+            return false;
+          })
+          .sort((a, b) => Number(a.id) - Number(b.id))
+          .slice(0, limit);
+
+        const claimed: Row[] = [];
+        for (const evt of eligible) {
+          evt.status = 'processing';
+          evt.next_attempt_at = leaseExpiresAt;
+          claimed.push({ ...evt });
+        }
+
+        return { data: claimed, error: null };
+      }
+
+      if (fnName === 'tx_heartbeat_background_job') {
+        const jobId = String(params.p_job_id);
+        const workerId = String(params.p_worker_id);
+        const leaseSeconds = Math.max(5, Number(params.p_lease_seconds ?? 30));
+        const row = this.tables.background_jobs.find(
+          (j) =>
+            String(j.id) === jobId &&
+            String(j.status) === 'running' &&
+            String(j.lease_owner) === workerId,
+        );
+        if (!row) {
+          return { data: false, error: null };
+        }
+        const nowIso = new Date().toISOString();
+        row.lease_expires_at = new Date(Date.now() + leaseSeconds * 1000).toISOString();
+        row.heartbeat_at = nowIso;
+        return { data: true, error: null };
+      }
+
+      if (fnName === 'tx_upsert_worker_heartbeat') {
+        const workerId = String(params.p_worker_id);
+        const nowIso = new Date().toISOString();
+        const existing = this.tables.worker_nodes.find((w) => String(w.worker_id) === workerId);
+        const jobsDoneDelta = Math.max(0, Number(params.p_jobs_completed_delta ?? 0));
+        const jobsFailDelta = Math.max(0, Number(params.p_jobs_failed_delta ?? 0));
+        const outboxDoneDelta = Math.max(0, Number(params.p_outbox_completed_delta ?? 0));
+        const outboxFailDelta = Math.max(0, Number(params.p_outbox_failed_delta ?? 0));
+
+        if (existing) {
+          existing.hostname = String(params.p_hostname ?? existing.hostname ?? '');
+          existing.pid = Number(params.p_pid ?? existing.pid ?? 0);
+          existing.status = String(params.p_status ?? existing.status ?? 'online');
+          existing.capabilities_json = params.p_capabilities_json ?? existing.capabilities_json ?? {};
+          existing.poll_interval_ms = Number(params.p_poll_interval_ms ?? existing.poll_interval_ms ?? 5000);
+          existing.lease_seconds = Number(params.p_lease_seconds ?? existing.lease_seconds ?? 30);
+          existing.jobs_completed = Number(existing.jobs_completed ?? 0) + jobsDoneDelta;
+          existing.jobs_failed = Number(existing.jobs_failed ?? 0) + jobsFailDelta;
+          existing.outbox_completed = Number(existing.outbox_completed ?? 0) + outboxDoneDelta;
+          existing.outbox_failed = Number(existing.outbox_failed ?? 0) + outboxFailDelta;
+          existing.last_heartbeat_at = nowIso;
+          existing.updated_at = nowIso;
+          return { data: { ...existing }, error: null };
+        }
+
+        const created: Row = {
+          worker_id: workerId,
+          hostname: String(params.p_hostname ?? ''),
+          pid: Number(params.p_pid ?? 0),
+          status: String(params.p_status ?? 'online'),
+          capabilities_json: params.p_capabilities_json ?? {},
+          poll_interval_ms: Number(params.p_poll_interval_ms ?? 5000),
+          lease_seconds: Number(params.p_lease_seconds ?? 30),
+          jobs_completed: jobsDoneDelta,
+          jobs_failed: jobsFailDelta,
+          outbox_completed: outboxDoneDelta,
+          outbox_failed: outboxFailDelta,
+          last_heartbeat_at: nowIso,
+          started_at: nowIso,
+          updated_at: nowIso,
+        };
+        this.tables.worker_nodes.push(created);
+        return { data: { ...created }, error: null };
+      }
+
+      if (fnName === 'tx_consume_rate_limit') {
+        const bucketKey = String(params.p_bucket_key);
+        const windowMs = Math.max(1000, Number(params.p_window_ms ?? 60_000));
+        const maxReq = Math.max(1, Number(params.p_max_requests ?? 1));
+        const nowMs = Date.now();
+
+        let bucket = this.tables.rate_limit_buckets.find((b) => String(b.bucket_key) === bucketKey);
+        if (!bucket || Date.parse(String(bucket.reset_at)) <= nowMs) {
+          const resetAt = new Date(nowMs + windowMs).toISOString();
+          if (!bucket) {
+            bucket = {
+              bucket_key: bucketKey,
+              window_started_at: new Date(nowMs).toISOString(),
+              reset_at: resetAt,
+              hit_count: 1,
+            };
+            this.tables.rate_limit_buckets.push(bucket);
+          } else {
+            bucket.window_started_at = new Date(nowMs).toISOString();
+            bucket.reset_at = resetAt;
+            bucket.hit_count = 1;
+          }
+        } else {
+          bucket.hit_count = Number(bucket.hit_count ?? 0) + 1;
+        }
+
+        const count = Number(bucket.hit_count);
+        return {
+          data: {
+            allowed: count <= maxReq,
+            count,
+            remaining: Math.max(0, maxReq - count),
+            resetAtMs: Date.parse(String(bucket.reset_at)),
+          },
+          error: null,
+        };
+      }
+
       return {
         data: null,
         error: { code: '42883', message: `function public.${fnName} does not exist` },
@@ -918,6 +1106,16 @@ class MockQueryBuilder {
     return this;
   }
 
+  gte(col: string, val: unknown) {
+    this.filters.push({ type: 'gte', col, val });
+    return this;
+  }
+
+  lt(col: string, val: unknown) {
+    this.filters.push({ type: 'lt', col, val });
+    return this;
+  }
+
   lte(col: string, val: unknown) {
     this.filters.push({ type: 'lte', col, val });
     return this;
@@ -982,9 +1180,33 @@ class MockQueryBuilder {
         const regex = new RegExp(`^${escaped}$`, 'i');
         if (!regex.test(String(rv ?? ''))) return false;
       } else if (f.type === 'gt') {
-        if (rv === null || rv === undefined || String(rv) <= String(f.val)) return false;
+        if (rv === null || rv === undefined) return false;
+        if (typeof rv === 'number' && typeof f.val === 'number') {
+          if (rv <= f.val) return false;
+        } else if (String(rv) <= String(f.val)) {
+          return false;
+        }
+      } else if (f.type === 'gte') {
+        if (rv === null || rv === undefined) return false;
+        if (typeof rv === 'number' && typeof f.val === 'number') {
+          if (rv < f.val) return false;
+        } else if (String(rv) < String(f.val)) {
+          return false;
+        }
+      } else if (f.type === 'lt') {
+        if (rv === null || rv === undefined) return false;
+        if (typeof rv === 'number' && typeof f.val === 'number') {
+          if (rv >= f.val) return false;
+        } else if (String(rv) >= String(f.val)) {
+          return false;
+        }
       } else if (f.type === 'lte') {
-        if (rv === null || rv === undefined || String(rv) > String(f.val)) return false;
+        if (rv === null || rv === undefined) return false;
+        if (typeof rv === 'number' && typeof f.val === 'number') {
+          if (rv > f.val) return false;
+        } else if (String(rv) > String(f.val)) {
+          return false;
+        }
       } else if (f.type === 'or') {
         const clauses = String(f.val)
           .split(',')

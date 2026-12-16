@@ -119,6 +119,13 @@ export interface OutboxEventEntry {
   processedAt: string | null;
 }
 
+export interface CursorPagination {
+  limit: number;
+  cursor: string | null;
+  nextCursor: string | null;
+  hasMore: boolean;
+}
+
 export interface NotificationEntry {
   id: number;
   organizationId: number;
@@ -128,6 +135,7 @@ export interface NotificationEntry {
   body: string;
   status: string;
   correlationId: string;
+  traceId?: string | null;
   createdAt: string;
 }
 
@@ -442,9 +450,16 @@ export class ForgeCoreClient {
     );
   }
 
-  getRecords(moduleKey?: string): Promise<{ records: TenantRecord[] }> {
-    const q = moduleKey ? `?moduleKey=${encodeURIComponent(moduleKey)}` : '';
-    return this.request(`/tenants/records${q}`);
+  getRecords(
+    moduleKey?: string,
+    opts?: { cursor?: string; limit?: number },
+  ): Promise<{ records: TenantRecord[]; total?: number; pagination?: CursorPagination }> {
+    const params = new URLSearchParams();
+    if (moduleKey) params.set('moduleKey', moduleKey);
+    if (opts?.cursor) params.set('cursor', opts.cursor);
+    if (opts?.limit) params.set('limit', String(opts.limit));
+    const qs = params.toString();
+    return this.request(`/tenants/records${qs ? `?${qs}` : ''}`);
   }
 
   createRecord(payload: {
@@ -475,8 +490,17 @@ export class ForgeCoreClient {
     });
   }
 
-  getAuditLogs(): Promise<{ auditLogs: AuditLogEntry[] }> {
-    return this.request('/tenants/audit');
+  getAuditLogs(opts?: {
+    cursor?: string;
+    limit?: number;
+    action?: string;
+  }): Promise<{ auditLogs: AuditLogEntry[]; pagination?: CursorPagination }> {
+    const params = new URLSearchParams();
+    if (opts?.cursor) params.set('cursor', opts.cursor);
+    if (opts?.limit) params.set('limit', String(opts.limit));
+    if (opts?.action) params.set('action', opts.action);
+    const qs = params.toString();
+    return this.request(`/tenants/audit${qs ? `?${qs}` : ''}`);
   }
 
   getOutbox(): Promise<{ events: OutboxEventEntry[] }> {
@@ -527,11 +551,16 @@ export class ForgeCoreClient {
     );
   }
 
-  getNotifications(): Promise<{
+  getNotifications(opts?: { cursor?: string; limit?: number }): Promise<{
     notifications: NotificationEntry[];
     emailProvider?: EmailProviderInfo;
+    pagination?: CursorPagination;
   }> {
-    return this.request('/tenants/notifications');
+    const params = new URLSearchParams();
+    if (opts?.cursor) params.set('cursor', opts.cursor);
+    if (opts?.limit) params.set('limit', String(opts.limit));
+    const qs = params.toString();
+    return this.request(`/tenants/notifications${qs ? `?${qs}` : ''}`);
   }
 
   getNotificationPreferences(): Promise<{

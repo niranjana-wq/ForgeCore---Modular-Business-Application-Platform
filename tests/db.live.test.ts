@@ -317,6 +317,74 @@ test('Live PostgreSQL: migrations up/down, RLS cross-tenant isolation, and audit
     );
     assert.equal(rolledBackRows.rows.length, 0);
 
+    // Verify M1 migration 012: worker_nodes, rate_limit_buckets locked down & concurrent SKIP LOCKED claiming
+    for (const m1Tbl of ['worker_nodes', 'rate_limit_buckets']) {
+      await client.query('begin');
+      await client.query('set local role authenticated');
+      await assert.rejects(
+        () => client.query(`select * from public.${m1Tbl} limit 1`),
+        /permission denied/i,
+        `authenticated user must not read ${m1Tbl}`,
+      );
+      await client.query('rollback');
+    }
+
+    // Seed 6 background jobs and claim concurrently across two separate DB connections
+    for (let i = 0; i < 6; i += 1) {
+      await client.query(
+        `insert into public.background_jobs (organization_id, job_type, idempotency_key, correlation_id, status)
+         values ($1, 'audit.digest', $2, 'corr-skip-locked', 'queued')`,
+        [orgA, `live-skip-locked-${i}`],
+      );
+    }
+    const client2 = await pool.connect();
+    try {
+      const [claim1, claim2] = await Promise.all([
+        client.query<{ id: string }>(
+          `select id from public.tx_claim_background_jobs('live-worker-1', 3, 30, $1)`,
+          [orgA],
+        ),
+        client2.query<{ id: string }>(
+          `select id from public.tx_claim_background_jobs('live-worker-2', 3, 30, $1)`,
+          [orgA],
+        ),
+      ]);
+      const ids1 = claim1.rows.map((r) => r.id);
+      const ids2 = claim2.rows.map((r) => r.id);
+      assert.equal(ids1.length + ids2.length, 6);
+      assert.equal(new Set([...ids1, ...ids2]).size, 6, 'Concurrent SKIP LOCKED claims must never overlap');
+
+      const hbRes = await client.query<{ ok: boolean }>(
+        `select public.tx_heartbeat_background_job($1::uuid, 'live-worker-1', 45) as ok`,
+        [ids1[0]],
+      );
+      assert.equal(hbRes.rows[0].ok, true);
+    } finally {
+      client2.release();
+    }
+
+    await client.query(
+      `select public.tx_upsert_worker_heartbeat('live-worker-1', 'ci-host', 1001, 'online', 5000, 30, '{"skipLocked":true}'::jsonb, 3, 0, 1, 0)`,
+    );
+    const workerRow = await client.query<{ jobs_completed: string; status: string }>(
+      `select jobs_completed, status from public.worker_nodes where worker_id = 'live-worker-1'`,
+    );
+    assert.equal(workerRow.rows[0].status, 'online');
+    assert.equal(Number(workerRow.rows[0].jobs_completed), 3);
+
+    const rl1 = await client.query<{ res: { allowed: boolean; count: number; remaining: number } }>(
+      `select public.tx_consume_rate_limit('live-test-key', 60000, 2) as res`,
+    );
+    const rl2 = await client.query<{ res: { allowed: boolean; count: number; remaining: number } }>(
+      `select public.tx_consume_rate_limit('live-test-key', 60000, 2) as res`,
+    );
+    const rl3 = await client.query<{ res: { allowed: boolean; count: number; remaining: number } }>(
+      `select public.tx_consume_rate_limit('live-test-key', 60000, 2) as res`,
+    );
+    assert.equal(rl1.rows[0].res.allowed, true);
+    assert.equal(rl2.rows[0].res.allowed, true);
+    assert.equal(rl3.rows[0].res.allowed, false);
+
     // Test all down migrations in reverse order, then re-apply up migrations
     const downFiles = upFiles
       .slice()

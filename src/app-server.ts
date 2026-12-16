@@ -7,6 +7,13 @@ import { attachCorrelationId, type AuthRequest } from './middleware/auth.ts';
 import { apiRouter } from './core/router.ts';
 import { getEmailProviderStatus } from './core/email.ts';
 import {
+  collectOperationalMetrics,
+  computeDurationSummary,
+  getRecentSpans,
+  getTelemetryCounters,
+  recordDurationMetric,
+} from './core/telemetry.ts';
+import {
   getPublicSupabaseConfig,
   getServiceKeyRoleWarning,
   getSupabaseAdmin,
@@ -122,8 +129,10 @@ export function createApiApp() {
       next();
       return;
     }
-    const started = Date.now();
+    const started = performance.now();
     res.on('finish', () => {
+      const durationMs = Number((performance.now() - started).toFixed(2));
+      recordDurationMetric('api_request', durationMs);
       httpRequestsTotal += 1;
       if (res.statusCode >= 500) httpErrorsTotal += 1;
       if (res.statusCode === 429) rateLimitedTotal += 1;
@@ -131,18 +140,27 @@ export function createApiApp() {
         method: req.method,
         path: req.originalUrl,
         status: res.statusCode,
-        durationMs: Date.now() - started,
+        durationMs,
         correlationId: req.correlationId ?? 'unknown',
+        traceId: req.traceId ?? null,
+        spanId: req.spanId ?? null,
         organizationId: req.tenant?.organizationId ?? null,
       });
     });
     next();
   });
 
-  app.get('/api/v1/metrics', (req: AuthRequest, res) => {
+  app.get('/api/v1/metrics', async (req: AuthRequest, res) => {
+    const runtimeConfig = loadRuntimeConfig();
     const emailStatus = getEmailProviderStatus();
     const uptimeSeconds = Math.floor(process.uptime());
     const memoryRssBytes = process.memoryUsage().rss;
+    const operational = await collectOperationalMetrics();
+    const apiLatency = computeDurationSummary('api_request');
+    const outboxLatency = computeDurationSummary('worker_outbox');
+    const jobLatency = computeDurationSummary('worker_job');
+    const claimLatency = computeDurationSummary('db_claim');
+    const telemetryCounters = getTelemetryCounters();
     const format = String(req.query.format ?? '').toLowerCase();
     const acceptsPrometheus =
       format === 'prometheus' || String(req.headers.accept ?? '').includes('text/plain');
@@ -166,6 +184,49 @@ export function createApiApp() {
           '# HELP forgecore_memory_rss_bytes Resident set memory bytes',
           '# TYPE forgecore_memory_rss_bytes gauge',
           `forgecore_memory_rss_bytes ${memoryRssBytes}`,
+          '# HELP forgecore_outbox_queue_depth Current outbox events grouped by active status',
+          '# TYPE forgecore_outbox_queue_depth gauge',
+          `forgecore_outbox_queue_depth{status="pending"} ${operational.queueDepth.outboxPending}`,
+          `forgecore_outbox_queue_depth{status="failed"} ${operational.queueDepth.outboxFailed}`,
+          `forgecore_outbox_queue_depth{status="processing"} ${operational.queueDepth.outboxProcessing}`,
+          '# HELP forgecore_outbox_dead_letter_total Current dead-letter outbox events',
+          '# TYPE forgecore_outbox_dead_letter_total gauge',
+          `forgecore_outbox_dead_letter_total ${operational.queueDepth.outboxDeadLetter}`,
+          '# HELP forgecore_jobs_queue_depth Current background jobs grouped by active status',
+          '# TYPE forgecore_jobs_queue_depth gauge',
+          `forgecore_jobs_queue_depth{status="queued"} ${operational.queueDepth.jobsQueued}`,
+          `forgecore_jobs_queue_depth{status="failed"} ${operational.queueDepth.jobsFailed}`,
+          `forgecore_jobs_queue_depth{status="running"} ${operational.queueDepth.jobsRunning}`,
+          '# HELP forgecore_jobs_dead_letter_total Current dead-letter background jobs',
+          '# TYPE forgecore_jobs_dead_letter_total gauge',
+          `forgecore_jobs_dead_letter_total ${operational.queueDepth.jobsDeadLetter}`,
+          '# HELP forgecore_oldest_pending_outbox_age_seconds Age in seconds of oldest pending or failed outbox event',
+          '# TYPE forgecore_oldest_pending_outbox_age_seconds gauge',
+          `forgecore_oldest_pending_outbox_age_seconds ${operational.oldestPendingAgeSeconds.outbox}`,
+          '# HELP forgecore_oldest_pending_job_age_seconds Age in seconds of oldest due queued or failed background job',
+          '# TYPE forgecore_oldest_pending_job_age_seconds gauge',
+          `forgecore_oldest_pending_job_age_seconds ${operational.oldestPendingAgeSeconds.jobs}`,
+          '# HELP forgecore_workers_online Active healthy worker nodes',
+          '# TYPE forgecore_workers_online gauge',
+          `forgecore_workers_online ${operational.workers.onlineCount}`,
+          '# HELP forgecore_workers_stale Stale worker nodes exceeding heartbeat threshold',
+          '# TYPE forgecore_workers_stale gauge',
+          `forgecore_workers_stale ${operational.workers.staleCount}`,
+          '# HELP forgecore_http_request_duration_ms_avg Average HTTP request latency in ms',
+          '# TYPE forgecore_http_request_duration_ms_avg gauge',
+          `forgecore_http_request_duration_ms_avg ${apiLatency.avgMs}`,
+          '# HELP forgecore_http_request_duration_ms_p95 95th percentile HTTP request latency in ms',
+          '# TYPE forgecore_http_request_duration_ms_p95 gauge',
+          `forgecore_http_request_duration_ms_p95 ${apiLatency.p95Ms}`,
+          '# HELP forgecore_worker_job_duration_ms_avg Average worker background job execution latency in ms',
+          '# TYPE forgecore_worker_job_duration_ms_avg gauge',
+          `forgecore_worker_job_duration_ms_avg ${jobLatency.avgMs}`,
+          '# HELP forgecore_worker_job_duration_ms_p95 95th percentile worker background job execution latency in ms',
+          '# TYPE forgecore_worker_job_duration_ms_p95 gauge',
+          `forgecore_worker_job_duration_ms_p95 ${jobLatency.p95Ms}`,
+          '# HELP forgecore_worker_outbox_duration_ms_avg Average outbox dispatch latency in ms',
+          '# TYPE forgecore_worker_outbox_duration_ms_avg gauge',
+          `forgecore_worker_outbox_duration_ms_avg ${outboxLatency.avgMs}`,
         ].join('\n') + '\n',
       );
       return;
@@ -173,7 +234,7 @@ export function createApiApp() {
 
     res.json({
       service: 'forgecore-platform',
-      environment: config.NODE_ENV,
+      environment: runtimeConfig.NODE_ENV,
       uptimeSeconds,
       memoryRssBytes,
       httpRequestsTotal,
@@ -181,7 +242,24 @@ export function createApiApp() {
       rateLimitedTotal,
       emailConfigured: emailStatus.configured,
       emailProvider: emailStatus.provider,
-      backgroundWorkerSweepEnabled: true,
+      backgroundWorkerSweepEnabled: runtimeConfig.inProcessOutboxSweepEnabled,
+      queueDepth: operational.queueDepth,
+      oldestPendingAgeSeconds: operational.oldestPendingAgeSeconds,
+      workers: operational.workers,
+      latency: {
+        apiRequest: apiLatency,
+        workerOutbox: outboxLatency,
+        workerJob: jobLatency,
+        dbClaim: claimLatency,
+      },
+      workerCounters: telemetryCounters,
+      tracing: {
+        traceparentProtocol: 'w3c-trace-context',
+        otelConfigured: Boolean(runtimeConfig.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT.trim()),
+        otelServiceName: runtimeConfig.OTEL_SERVICE_NAME,
+        recentSpansCount: getRecentSpans().length,
+      },
+      trace_id: req.traceId,
       correlation_id: req.correlationId,
       timestamp: new Date().toISOString(),
     });

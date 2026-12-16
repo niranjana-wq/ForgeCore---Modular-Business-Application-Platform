@@ -2,85 +2,87 @@ import 'dotenv/config';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createStructuredLogger, loadRuntimeConfig } from './core/config.ts';
-import { getSupabaseAdmin, isSupabaseServerConfigured } from './lib/supabase-admin.ts';
+import { isSupabaseServerConfigured } from './lib/supabase-admin.ts';
 import {
   cleanupExpiredSecurityRecords,
-  dispatchOutboxForOrganization,
-  processBackgroundJobsForOrganization,
+  markWorkerStopped,
+  processBackgroundJobsBatchAcrossTenants,
+  processOutboxBatchAcrossTenants,
+  upsertWorkerHeartbeat,
 } from './core/outbox.ts';
 
 const config = loadRuntimeConfig();
 const logger = createStructuredLogger('forgecore-worker', config.LOG_LEVEL);
 let running = true;
 
-export async function runWorkerCycle() {
+export async function runWorkerCycle(options?: {
+  workerId?: string;
+  leaseSeconds?: number;
+  pollIntervalMs?: number;
+}) {
+  const runtime = loadRuntimeConfig();
+  const workerId = options?.workerId ?? runtime.WORKER_ID;
+  const leaseSeconds = options?.leaseSeconds ?? runtime.WORKER_LEASE_SECONDS;
+  const pollIntervalMs = options?.pollIntervalMs ?? runtime.WORKER_POLL_INTERVAL_MS;
+
   if (!isSupabaseServerConfigured()) {
-    logger.debug('Worker idle: Supabase server credentials not configured.');
-    return;
+    logger.debug('Worker idle: Supabase server credentials not configured.', { workerId });
+    return { outbox: { scanned: 0, completed: 0, failed: 0, skippedDuplicate: 0 }, jobs: { scanned: 0, completed: 0, failed: 0, reclaimed: 0 } };
   }
+
+  await upsertWorkerHeartbeat({
+    workerId,
+    status: 'online',
+    pollIntervalMs,
+    leaseSeconds,
+    capabilities: { outbox: true, jobs: true, skipLocked: true },
+  });
 
   await cleanupExpiredSecurityRecords().catch(() => undefined);
 
-  const supabase = getSupabaseAdmin();
+  const started = performance.now();
+  const outboxResult = await processOutboxBatchAcrossTenants({
+    workerId,
+    limit: 50,
+    leaseSeconds,
+  });
 
-  const { data: outboxOrgs, error: outboxErr } = await supabase
-    .from('outbox_events')
-    .select('organization_id')
-    .in('status', ['pending', 'failed', 'processing'])
-    .limit(50);
+  const jobResult = running
+    ? await processBackgroundJobsBatchAcrossTenants({
+        workerId,
+        limit: 20,
+        leaseSeconds,
+      })
+    : { scanned: 0, completed: 0, failed: 0, reclaimed: 0 };
 
-  if (outboxErr) {
-    logger.warn('Failed to poll outbox_events', {
-      code: outboxErr.code,
-      message: outboxErr.message,
+  if (
+    outboxResult.completed > 0 ||
+    outboxResult.failed > 0 ||
+    jobResult.completed > 0 ||
+    jobResult.failed > 0
+  ) {
+    await upsertWorkerHeartbeat({
+      workerId,
+      status: 'online',
+      pollIntervalMs,
+      leaseSeconds,
+      outboxCompletedDelta: outboxResult.completed,
+      outboxFailedDelta: outboxResult.failed,
+      jobsCompletedDelta: jobResult.completed,
+      jobsFailedDelta: jobResult.failed,
     });
   }
 
-  const { data: jobOrgs } = await supabase
-    .from('background_jobs')
-    .select('organization_id')
-    .in('status', ['queued', 'failed', 'running'])
-    .limit(50)
-    .then((res) => res, () => ({ data: [] as { organization_id: number }[] }));
-
-  const orgIds = Array.from(
-    new Set([
-      ...(outboxOrgs ?? []).map((o) => Number(o.organization_id)),
-      ...(jobOrgs ?? []).map((o) => Number(o.organization_id)),
-    ]),
-  );
-
-  for (const orgId of orgIds) {
-    if (!running) break;
-    const started = Date.now();
-    try {
-      const outboxResult = await dispatchOutboxForOrganization({
-        organizationId: orgId,
-        leaseSeconds: config.WORKER_LEASE_SECONDS,
-      });
-      const jobResult = await processBackgroundJobsForOrganization({
-        organizationId: orgId,
-        workerId: config.WORKER_ID,
-        leaseSeconds: config.WORKER_LEASE_SECONDS,
-      });
-
-      if (outboxResult.scanned > 0 || jobResult.scanned > 0) {
-        logger.info('Worker cycle processed tenant queue', {
-          workerId: config.WORKER_ID,
-          organizationId: orgId,
-          durationMs: Date.now() - started,
-          outbox: outboxResult,
-          jobs: jobResult,
-        });
-      }
-    } catch (err) {
-      logger.error('Worker failed processing tenant queue', {
-        workerId: config.WORKER_ID,
-        organizationId: orgId,
-        error: err instanceof Error ? err.message : 'unknown error',
-      });
-    }
+  if (outboxResult.scanned > 0 || jobResult.scanned > 0) {
+    logger.info('Worker cycle processed global queues', {
+      workerId,
+      durationMs: Number((performance.now() - started).toFixed(2)),
+      outbox: outboxResult,
+      jobs: jobResult,
+    });
   }
+
+  return { outbox: outboxResult, jobs: jobResult };
 }
 
 export async function startWorker() {
@@ -94,7 +96,7 @@ export async function startWorker() {
   let wakeSleep: (() => void) | null = null;
 
   const shutdown = (signal: string) => {
-    logger.info('Worker received shutdown signal', { signal });
+    logger.info('Worker received shutdown signal', { signal, workerId: config.WORKER_ID });
     running = false;
     if (sleepTimer) {
       clearTimeout(sleepTimer);
@@ -109,7 +111,18 @@ export async function startWorker() {
   process.on('SIGINT', () => shutdown('SIGINT'));
 
   while (running) {
-    await runWorkerCycle();
+    try {
+      await runWorkerCycle({
+        workerId: config.WORKER_ID,
+        leaseSeconds: config.WORKER_LEASE_SECONDS,
+        pollIntervalMs: config.WORKER_POLL_INTERVAL_MS,
+      });
+    } catch (err) {
+      logger.error('Worker cycle failed', {
+        workerId: config.WORKER_ID,
+        error: err instanceof Error ? err.message : 'unknown error',
+      });
+    }
     if (!running) break;
     await new Promise<void>((resolve) => {
       wakeSleep = resolve;
@@ -121,7 +134,8 @@ export async function startWorker() {
     });
   }
 
-  logger.info('ForgeCore background worker stopped cleanly');
+  await markWorkerStopped(config.WORKER_ID);
+  logger.info('ForgeCore background worker stopped cleanly', { workerId: config.WORKER_ID });
 }
 
 const isMainModule =

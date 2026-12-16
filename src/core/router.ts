@@ -33,8 +33,19 @@ import {
   validateWebhookEndpoint,
 } from './security.ts';
 import { mergeVariationCatalog, resolveTenantQuotas } from '../apps/variations/registry.ts';
+import { collectOperationalMetrics, getActiveTraceContext } from './telemetry.ts';
 import { canTransitionLeadStage, type LeadStage } from '../../apps/leadflow/src/index.ts';
 import { canTransitionLeaveStatus, type LeaveRequestStatus } from '../../apps/hrflow/src/index.ts';
+
+function parseCursorId(rawCursor: unknown): number | null | 'INVALID' {
+  if (rawCursor === undefined || rawCursor === null) return null;
+  const trimmed = String(rawCursor).trim();
+  if (!trimmed) return null;
+  if (!/^\d+$/.test(trimmed)) return 'INVALID';
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) return 'INVALID';
+  return parsed;
+}
 
 async function getModuleAllowedStatuses(
   supabase: ReturnType<typeof getSupabaseAdmin>,
@@ -81,6 +92,7 @@ function formatNotificationRow(n: Record<string, unknown>) {
     body: String(n.body),
     status: String(n.status),
     correlationId: String(n.correlation_id),
+    traceId: n.trace_id ? String(n.trace_id) : null,
     createdAt: String(n.created_at),
   };
 }
@@ -227,6 +239,7 @@ async function sendWorkflowNotifications(params: {
   const email = params.recipientEmail.trim().toLowerCase();
   if (!email || !email.includes('@')) return;
 
+  const trace = getActiveTraceContext();
   const inAppOptOut = await isRecipientUnsubscribed(params.supabase, params.orgId, email, 'in-app');
   await params.supabase.from('notification_records').insert({
     organization_id: params.orgId,
@@ -236,6 +249,8 @@ async function sendWorkflowNotifications(params: {
     body: inAppOptOut ? `${params.body} (Skipped: recipient unsubscribed)` : params.body,
     status: inAppOptOut ? 'failed' : 'delivered',
     correlation_id: params.correlationId,
+    trace_id: trace?.traceId ?? null,
+    traceparent: trace?.traceparent ?? null,
   });
 
   const emailOptOut = await isRecipientUnsubscribed(params.supabase, params.orgId, email, 'email');
@@ -248,6 +263,8 @@ async function sendWorkflowNotifications(params: {
       body: `${params.body} (Skipped: recipient unsubscribed from email notifications)`,
       status: 'failed',
       correlation_id: params.correlationId,
+      trace_id: trace?.traceId ?? null,
+      traceparent: trace?.traceparent ?? null,
     });
   } else {
     const mailRes = await sendPlatformEmail({
@@ -264,6 +281,8 @@ async function sendWorkflowNotifications(params: {
       body: `${params.body} (${mailRes.detail})`,
       status: mailRes.status,
       correlation_id: params.correlationId,
+      trace_id: trace?.traceId ?? null,
+      traceparent: trace?.traceparent ?? null,
     });
   }
 }
@@ -2022,8 +2041,15 @@ tenantRouter.get('/records', requirePermission('records.read'), async (req: Auth
       ? req.query.status.trim()
       : null;
     const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+    const cursorId = parseCursorId(req.query.cursor);
+    if (cursorId === 'INVALID') {
+      sendApiError(res, 400, 'INVALID_CURSOR', 'Cursor must be a positive integer record ID.', req.correlationId);
+      return;
+    }
+
     const limitParam = Number(req.query.limit);
-    const limit = Number.isInteger(limitParam) && limitParam > 0 ? Math.min(limitParam, 500) : 500;
+    const defaultLimit = cursorId !== null ? 50 : 500;
+    const limit = Number.isInteger(limitParam) && limitParam > 0 ? Math.min(limitParam, 500) : defaultLimit;
 
     const hasEmployeesRead = req.tenant!.permissions.includes('employees.read');
     const hasLeadsRead = req.tenant!.permissions.includes('leads.read');
@@ -2053,14 +2079,27 @@ tenantRouter.get('/records', requirePermission('records.read'), async (req: Auth
       .select('*')
       .eq('organization_id', orgId)
       .is('deleted_at', null)
-      .order('id', { ascending: false })
-      .limit(limit);
+      .order('id', { ascending: false });
 
+    if (cursorId !== null) {
+      query = query.lt('id', cursorId);
+    }
     if (moduleKey) {
       query = query.eq('module_key', moduleKey);
     }
     if (statusFilter) {
       query = query.eq('status', statusFilter);
+    }
+    if (!hasEmployeesRead) {
+      query = query.neq('module_key', 'variation.hrflow');
+    }
+    if (!hasLeadsRead) {
+      query = query.neq('module_key', 'variation.leadflow');
+    }
+    if (!q) {
+      query = query.limit(limit + 1);
+    } else {
+      query = query.limit(500);
     }
 
     const { data: rows, error } = await query;
@@ -2091,9 +2130,19 @@ tenantRouter.get('/records', requirePermission('records.read'), async (req: Auth
       );
     }
 
+    const hasMore = mapped.length > limit;
+    const page = hasMore ? mapped.slice(0, limit) : mapped;
+    const nextCursor = hasMore && page.length > 0 ? String(page[page.length - 1].id) : null;
+
     res.json({
-      records: mapped,
-      total: mapped.length,
+      records: page,
+      total: page.length,
+      pagination: {
+        limit,
+        cursor: cursorId !== null ? String(cursorId) : null,
+        nextCursor,
+        hasMore,
+      },
       correlation_id: req.correlationId,
     });
   } catch (error) {
@@ -2242,6 +2291,9 @@ tenantRouter.post('/records', requirePermission('records.write'), async (req: Au
       typeof (dataJson as Record<string, unknown>).assigneeEmail === 'string'
         ? String((dataJson as Record<string, unknown>).assigneeEmail).trim()
         : '';
+    const traceEnvelope = req.traceparent
+      ? { traceId: req.traceId, traceparent: req.traceparent }
+      : undefined;
     const extraEvents =
       assigneeEmail && assigneeEmail.includes('@')
         ? [
@@ -2253,11 +2305,13 @@ tenantRouter.post('/records', requirePermission('records.write'), async (req: Au
                 title,
                 status,
                 recipient: assigneeEmail.toLowerCase(),
+                ...(traceEnvelope ? { _trace: traceEnvelope } : {}),
               },
             },
           ]
         : [];
 
+    const recordEventId = crypto.randomUUID();
     const { data: created, error } = await supabase.rpc('tx_create_tenant_record', {
       p_organization_id: orgId,
       p_module_key: moduleKey,
@@ -2268,16 +2322,25 @@ tenantRouter.post('/records', requirePermission('records.write'), async (req: Au
       p_actor_user_id: req.internalUserId ?? null,
       p_actor_email: req.user!.email,
       p_correlation_id: req.correlationId ?? 'req',
-      p_event_id: crypto.randomUUID(),
+      p_event_id: recordEventId,
       p_extra_events: extraEvents,
       p_audit_metadata: {
         module_key: moduleKey,
         status,
         assigned_to: assigneeEmail || undefined,
+        ...(traceEnvelope ? { trace_id: traceEnvelope.traceId, traceparent: traceEnvelope.traceparent } : {}),
       },
     });
 
     if (error || !created) throw new Error(error?.message || 'Record insert failed.');
+    if (traceEnvelope) {
+      await supabase
+        .from('outbox_events')
+        .update({ trace_id: traceEnvelope.traceId, traceparent: traceEnvelope.traceparent })
+        .eq('event_id', recordEventId)
+        .eq('organization_id', orgId)
+        .then(() => undefined, () => undefined);
+    }
     const createdRec = created as Record<string, unknown>;
 
     if (assigneeEmail && assigneeEmail.includes('@')) {
@@ -2463,11 +2526,20 @@ tenantRouter.patch('/records/:recordId', requirePermission('records.write'), asy
     const txEvents: { event_id: string; event_type: string; payload_json: Record<string, unknown> }[] = [];
     let pendingNotification: { recipientEmail: string; subject: string; body: string } | null = null;
 
+    const traceEnvelope = req.traceparent
+      ? { traceId: req.traceId, traceparent: req.traceparent }
+      : undefined;
+
     if (nextAssignee && nextAssignee !== prevAssignee && nextAssignee.includes('@')) {
       txEvents.push({
         event_id: crypto.randomUUID(),
         event_type: 'record.assigned',
-        payload_json: { title: nextTitle, status: nextStatus, recipient: nextAssignee },
+        payload_json: {
+          title: nextTitle,
+          status: nextStatus,
+          recipient: nextAssignee,
+          ...(traceEnvelope ? { _trace: traceEnvelope } : {}),
+        },
       });
       pendingNotification = {
         recipientEmail: nextAssignee,
@@ -2493,6 +2565,7 @@ tenantRouter.patch('/records/:recordId', requirePermission('records.write'), asy
             previous_status: previous.status,
             status,
             recipient: normalizedTarget,
+            ...(traceEnvelope ? { _trace: traceEnvelope } : {}),
           },
         });
         pendingNotification = {
@@ -2514,7 +2587,12 @@ tenantRouter.patch('/records/:recordId', requirePermission('records.write'), asy
       p_actor_email: req.user!.email,
       p_correlation_id: req.correlationId ?? 'req',
       p_events: txEvents,
-      p_audit_metadata: { status, title_changed: Boolean(title), fields_updated: hasDataJson },
+      p_audit_metadata: {
+        status,
+        title_changed: Boolean(title),
+        fields_updated: hasDataJson,
+        ...(traceEnvelope ? { trace_id: traceEnvelope.traceId, traceparent: traceEnvelope.traceparent } : {}),
+      },
     });
 
     if (error) {
@@ -2587,13 +2665,14 @@ tenantRouter.delete('/records/:recordId', requirePermission('records.write'), as
       return;
     }
 
+    const deleteEventId = crypto.randomUUID();
     const { data: deleted, error } = await supabase.rpc('tx_delete_tenant_record', {
       p_organization_id: orgId,
       p_record_id: recordId,
       p_actor_user_id: req.internalUserId ?? null,
       p_actor_email: req.user!.email,
       p_correlation_id: req.correlationId ?? 'req',
-      p_event_id: crypto.randomUUID(),
+      p_event_id: deleteEventId,
     });
 
     if (error) {
@@ -2608,6 +2687,15 @@ tenantRouter.delete('/records/:recordId', requirePermission('records.write'), as
       return;
     }
 
+    if (req.traceparent && req.traceId) {
+      await supabase
+        .from('outbox_events')
+        .update({ trace_id: req.traceId, traceparent: req.traceparent })
+        .eq('event_id', deleteEventId)
+        .eq('organization_id', orgId)
+        .then(() => undefined, () => undefined);
+    }
+
     res.json({ deleted: true, id: recordId, correlation_id: req.correlationId });
   } catch (error) {
     console.error('Failed to delete record:', error);
@@ -2619,6 +2707,12 @@ tenantRouter.get('/audit', requirePermission('audit.read'), async (req: AuthRequ
   try {
     const supabase = getSupabaseAdmin();
     const orgId = req.tenant!.organizationId;
+    const cursorId = parseCursorId(req.query.cursor);
+    if (cursorId === 'INVALID') {
+      sendApiError(res, 400, 'INVALID_CURSOR', 'Cursor must be a positive integer audit log ID.', req.correlationId);
+      return;
+    }
+
     const limitParam = Number(req.query.limit);
     const limit = Number.isInteger(limitParam) && limitParam > 0 ? Math.min(limitParam, 250) : 250;
     const actionFilter =
@@ -2631,8 +2725,11 @@ tenantRouter.get('/audit', requirePermission('audit.read'), async (req: AuthRequ
       .select('*')
       .eq('organization_id', orgId)
       .order('id', { ascending: false })
-      .limit(limit);
+      .limit(limit + 1);
 
+    if (cursorId !== null) {
+      query = query.lt('id', cursorId);
+    }
     if (actionFilter) {
       query = query.eq('action', actionFilter);
     }
@@ -2641,8 +2738,13 @@ tenantRouter.get('/audit', requirePermission('audit.read'), async (req: AuthRequ
 
     if (error) throw new Error('Audit query failed.');
 
+    const allRows = rows ?? [];
+    const hasMore = allRows.length > limit;
+    const page = hasMore ? allRows.slice(0, limit) : allRows;
+    const nextCursor = hasMore && page.length > 0 ? String(page[page.length - 1].id) : null;
+
     res.json({
-      auditLogs: (rows ?? []).map((a) => ({
+      auditLogs: page.map((a) => ({
         id: Number(a.id),
         organizationId: Number(a.organization_id),
         actorUserId: a.actor_user_id ? Number(a.actor_user_id) : null,
@@ -2651,9 +2753,16 @@ tenantRouter.get('/audit', requirePermission('audit.read'), async (req: AuthRequ
         resourceType: String(a.resource_type),
         resourceId: String(a.resource_id),
         correlationId: String(a.correlation_id),
+        traceId: a.trace_id ? String(a.trace_id) : null,
         metadataJson: (a.metadata_json ?? {}) as Record<string, unknown>,
         createdAt: String(a.created_at),
       })),
+      pagination: {
+        limit,
+        cursor: cursorId !== null ? String(cursorId) : null,
+        nextCursor,
+        hasMore,
+      },
       correlation_id: req.correlationId,
     });
   } catch (error) {
@@ -2877,6 +2986,8 @@ tenantRouter.post('/jobs', requirePermission('jobs.dispatch'), async (req: AuthR
         job_type: jobType,
         idempotency_key: idempotencyKey,
         correlation_id: req.correlationId ?? 'req',
+        trace_id: req.traceId ?? null,
+        traceparent: req.traceparent ?? null,
         payload_json: payload,
         status: 'queued',
       })
@@ -2920,6 +3031,7 @@ tenantRouter.post('/jobs', requirePermission('jobs.dispatch'), async (req: AuthR
         maxAttempts: Number(jobRow.max_attempts),
         leaseOwner: jobRow.lease_owner ? String(jobRow.lease_owner) : null,
         lastError: jobRow.last_error ? String(jobRow.last_error) : null,
+        traceId: jobRow.trace_id ? String(jobRow.trace_id) : req.traceId ?? null,
         scheduledAt: String(jobRow.scheduled_at),
         completedAt: jobRow.completed_at ? String(jobRow.completed_at) : null,
         createdAt: String(jobRow.created_at),
@@ -2931,6 +3043,25 @@ tenantRouter.post('/jobs', requirePermission('jobs.dispatch'), async (req: AuthR
     sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to enqueue background job.', req.correlationId);
   }
 });
+
+tenantRouter.get(
+  '/workers',
+  requireAnyPermission('jobs.dispatch', 'audit.read'),
+  async (req: AuthRequest, res) => {
+    try {
+      const operational = await collectOperationalMetrics();
+      res.json({
+        workers: operational.workers,
+        queueDepth: operational.queueDepth,
+        oldestPendingAgeSeconds: operational.oldestPendingAgeSeconds,
+        correlation_id: req.correlationId,
+      });
+    } catch (error) {
+      console.error('Failed to inspect worker health:', error);
+      sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to load worker node status.', req.correlationId);
+    }
+  },
+);
 
 tenantRouter.post('/jobs/:jobId/cancel', requirePermission('jobs.dispatch'), async (req: AuthRequest, res) => {
   try {
@@ -2999,6 +3130,14 @@ tenantRouter.get('/notifications', async (req: AuthRequest, res) => {
     const orgId = req.tenant!.organizationId;
     const perms = new Set(req.tenant!.permissions);
     const canViewAll = perms.has('notifications.send') || perms.has('audit.read');
+    const cursorId = parseCursorId(req.query.cursor);
+    if (cursorId === 'INVALID') {
+      sendApiError(res, 400, 'INVALID_CURSOR', 'Cursor must be a positive integer notification ID.', req.correlationId);
+      return;
+    }
+
+    const limitParam = Number(req.query.limit);
+    const limit = Number.isInteger(limitParam) && limitParam > 0 ? Math.min(limitParam, 250) : 50;
 
     let query = supabase
       .from('notification_records')
@@ -3008,14 +3147,30 @@ tenantRouter.get('/notifications', async (req: AuthRequest, res) => {
     if (!canViewAll && req.user?.email) {
       query = query.eq('recipient', req.user.email.trim().toLowerCase());
     }
+    if (cursorId !== null) {
+      query = query.lt('id', cursorId);
+    }
 
-    const { data: rows } = await query
+    const { data: rows, error } = await query
       .order('id', { ascending: false })
-      .limit(50);
+      .limit(limit + 1);
+
+    if (error) throw new Error('Notifications query failed.');
+
+    const allRows = rows ?? [];
+    const hasMore = allRows.length > limit;
+    const page = hasMore ? allRows.slice(0, limit) : allRows;
+    const nextCursor = hasMore && page.length > 0 ? String(page[page.length - 1].id) : null;
 
     res.json({
-      notifications: (rows ?? []).map((n) => formatNotificationRow(n as Record<string, unknown>)),
+      notifications: page.map((n) => formatNotificationRow(n as Record<string, unknown>)),
       emailProvider: getEmailProviderStatus(),
+      pagination: {
+        limit,
+        cursor: cursorId !== null ? String(cursorId) : null,
+        nextCursor,
+        hasMore,
+      },
       correlation_id: req.correlationId,
     });
   } catch (error) {
@@ -3193,6 +3348,8 @@ tenantRouter.post('/notifications', requirePermission('notifications.send'), asy
         body: storedBody,
         status: deliveryStatus,
         correlation_id: req.correlationId ?? 'req',
+        trace_id: req.traceId ?? null,
+        traceparent: req.traceparent ?? null,
       })
       .select()
       .single();

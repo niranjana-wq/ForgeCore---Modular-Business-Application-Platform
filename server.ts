@@ -33,10 +33,14 @@ async function startServer() {
 
   app.listen(PORT, HOST, () => {
     console.log(`ForgeCore server listening on http://${HOST}:${PORT}`);
-    const outboxTimer = setInterval(() => {
-      sweepPendingOutbox().catch(() => undefined);
-    }, 30_000);
-    outboxTimer.unref();
+    if (config.inProcessOutboxSweepEnabled) {
+      const outboxTimer = setInterval(() => {
+        sweepPendingOutbox().catch(() => undefined);
+      }, 30_000);
+      outboxTimer.unref();
+    } else {
+      console.log('In-process outbox sweep disabled (delegated to dedicated worker nodes).');
+    }
   });
 }
 

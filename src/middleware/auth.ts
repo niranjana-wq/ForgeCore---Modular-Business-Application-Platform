@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
 import { getSupabaseAdmin, isSupabaseServerConfigured } from '../lib/supabase-admin.ts';
+import { createTraceContext, runWithTraceContext } from '../core/telemetry.ts';
 
 export interface AuthenticatedUser {
   uid: string;
@@ -30,6 +31,9 @@ export interface TenantContext {
 
 export interface AuthRequest extends Request {
   correlationId?: string;
+  traceId?: string;
+  spanId?: string;
+  traceparent?: string;
   user?: AuthenticatedUser;
   authToken?: string;
   authTokenHash?: string;
@@ -64,9 +68,18 @@ export function attachCorrelationId(
   const headerVal = req.headers['x-correlation-id'];
   const correlationId =
     typeof headerVal === 'string' && headerVal.trim() ? headerVal.trim() : crypto.randomUUID();
+  const traceCtx = createTraceContext(req.headers['traceparent'], correlationId);
+
   req.correlationId = correlationId;
+  req.traceId = traceCtx.traceId;
+  req.spanId = traceCtx.spanId;
+  req.traceparent = traceCtx.traceparent;
+
   res.setHeader('X-Correlation-Id', correlationId);
-  next();
+  res.setHeader('X-Trace-Id', traceCtx.traceId);
+  res.setHeader('traceparent', traceCtx.traceparent);
+
+  runWithTraceContext(traceCtx, () => next());
 }
 
 export function sendApiError(

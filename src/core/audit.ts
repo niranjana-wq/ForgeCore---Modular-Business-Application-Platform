@@ -1,5 +1,6 @@
 import { getSupabaseAdmin } from '../lib/supabase-admin.ts';
 import { scrubMetadata } from './security.ts';
+import { getActiveTraceContext } from './telemetry.ts';
 
 export async function recordAuditEvent(params: {
   organizationId: number;
@@ -12,6 +13,7 @@ export async function recordAuditEvent(params: {
   metadata?: Record<string, unknown>;
 }): Promise<void> {
   const supabase = getSupabaseAdmin();
+  const trace = getActiveTraceContext();
   const { error } = await supabase.from('audit_logs').insert({
     organization_id: params.organizationId,
     actor_user_id: params.actorUserId ?? null,
@@ -20,6 +22,8 @@ export async function recordAuditEvent(params: {
     resource_type: params.resourceType,
     resource_id: params.resourceId,
     correlation_id: params.correlationId,
+    trace_id: trace?.traceId ?? null,
+    traceparent: trace?.traceparent ?? null,
     metadata_json: scrubMetadata(params.metadata ?? {}),
   });
 

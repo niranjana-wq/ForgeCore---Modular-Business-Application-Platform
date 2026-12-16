@@ -136,7 +136,7 @@ export function buildOpenApiSpec(basePath = '/api/v1') {
         put: { summary: 'Save custom fields, workflow stages, and pipeline board config' },
       },
       '/tenants/records': {
-        get: { summary: 'List/search/paginate tenant variation records' },
+        get: { summary: 'List/search tenant variation records using keyset cursor pagination (?cursor, ?limit)' },
         post: { summary: 'Create variation record (supports Idempotency-Key & assignment notifications)' },
       },
       '/tenants/records/{recordId}': {
@@ -152,8 +152,11 @@ export function buildOpenApiSpec(basePath = '/api/v1') {
       },
       '/tenants/jobs/{jobId}/cancel': { post: { summary: 'Cancel queued background job' } },
       '/tenants/jobs/{jobId}/retry': { post: { summary: 'Re-queue failed or dead-letter background job' } },
+      '/tenants/workers': {
+        get: { summary: 'Inspect active/stale worker_nodes, queue depth, and oldest pending ages' },
+      },
       '/tenants/notifications': {
-        get: { summary: 'List notification delivery records (inbox scoped for non-admin members)' },
+        get: { summary: 'List notification delivery records using keyset cursor pagination (?cursor, ?limit)' },
         post: { summary: 'Send in-app or email notification with delivery outcome' },
       },
       '/tenants/notifications/{notificationId}/retry': {
@@ -183,7 +186,7 @@ export function buildOpenApiSpec(basePath = '/api/v1') {
       '/tenants/api-keys/{keyId}': {
         delete: { summary: 'Revoke scoped tenant API key' },
       },
-      '/tenants/audit': { get: { summary: 'Query immutable tenant audit log' } },
+      '/tenants/audit': { get: { summary: 'Query immutable tenant audit log using keyset cursor pagination (?cursor, ?limit)' } },
       '/tenants/export': { get: { summary: 'Export tenant snapshot (JSON or CSV)' } },
       '/tenants/import': { post: { summary: 'Restore tenant snapshot (quota-enforced)' } },
       '/tenants/security-check': { post: { summary: 'Run live tenant isolation & RBAC verification' } },
