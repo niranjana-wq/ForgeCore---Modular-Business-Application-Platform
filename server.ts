@@ -26,12 +26,30 @@ async function startServer() {
     });
   } else {
     const { createServer: createViteServer } = await import('vite');
-    const hmrDisabled = process.env.DISABLE_HMR === 'true';
+    const hmrDisabled =
+      process.env.DISABLE_HMR === 'true' ||
+      (process.env.DISABLE_HMR !== 'false' && process.env.ENABLE_HMR !== 'true');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
+        ws: hmrDisabled ? false : undefined,
         hmr: hmrDisabled ? false : { server: httpServer },
       },
+      plugins: hmrDisabled
+        ? [
+            {
+              name: 'forgecore-disable-hmr-ws',
+              transform(code, id) {
+                if (id.replace(/\\/g, '/').includes('vite/dist/client/client.mjs')) {
+                  return code.replace(
+                    'transport.connect(createHMRHandler(handleMessage));',
+                    'transport.send = async () => {}; transport.invoke = async () => undefined; console.debug("[vite] HMR transport disabled.");',
+                  );
+                }
+              },
+            },
+          ]
+        : [],
       appType: 'spa',
     });
     app.use(vite.middlewares);
