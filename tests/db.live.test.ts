@@ -37,7 +37,7 @@ test('Live PostgreSQL: migrations up/down, RLS cross-tenant isolation, and audit
       .filter((f) => f.endsWith('.sql') && !f.endsWith('.down.sql'))
       .sort();
 
-    // Apply all up migrations (001 through 011)
+    // Apply all up migrations (001 through 016)
     for (const file of upFiles) {
       const sql = await fs.readFile(path.join(migrationsDir, file), 'utf8');
       await client.query(sql);
@@ -359,18 +359,43 @@ test('Live PostgreSQL: migrations up/down, RLS cross-tenant isolation, and audit
         [ids1[0]],
       );
       assert.equal(hbRes.rows[0].ok, true);
+
+      // Concurrent tx_claim_outbox_events SKIP LOCKED check across two DB connections
+      for (let i = 0; i < 4; i += 1) {
+        await client.query(
+          `insert into public.outbox_events (event_id, organization_id, event_type, correlation_id, payload_json, status)
+           values ($1, $2, 'record.created', 'corr-outbox-skip', '{}'::jsonb, 'pending')`,
+          [`live-outbox-skip-${i}`, orgA],
+        );
+      }
+      const [oc1, oc2] = await Promise.all([
+        client.query<{ event_id: string }>(
+          `select event_id from public.tx_claim_outbox_events('live-worker-1', 2, 30, $1)`,
+          [orgA],
+        ),
+        client2.query<{ event_id: string }>(
+          `select event_id from public.tx_claim_outbox_events('live-worker-2', 2, 30, $1)`,
+          [orgA],
+        ),
+      ]);
+      const oe1 = oc1.rows.map((r) => r.event_id);
+      const oe2 = oc2.rows.map((r) => r.event_id);
+      assert.equal(oe1.length + oe2.length, 4);
+      assert.equal(new Set([...oe1, ...oe2]).size, 4, 'Concurrent outbox SKIP LOCKED claims must never overlap');
     } finally {
       client2.release();
     }
 
     await client.query(
-      `select public.tx_upsert_worker_heartbeat('live-worker-1', 'ci-host', 1001, 'online', 5000, 30, '{"skipLocked":true}'::jsonb, 3, 0, 1, 0)`,
+      `select public.tx_upsert_worker_heartbeat('live-worker-1', 'ci-host', 1001, 'online', 5000, 30, '{"skipLocked":true}'::jsonb, 3, 0, 1, 0, 'local', 'dev-live-mac')`,
     );
-    const workerRow = await client.query<{ jobs_completed: string; status: string }>(
-      `select jobs_completed, status from public.worker_nodes where worker_id = 'live-worker-1'`,
+    const workerRow = await client.query<{ jobs_completed: string; status: string; worker_mode: string; device_id: string | null }>(
+      `select jobs_completed, status, worker_mode, device_id from public.worker_nodes where worker_id = 'live-worker-1'`,
     );
     assert.equal(workerRow.rows[0].status, 'online');
     assert.equal(Number(workerRow.rows[0].jobs_completed), 3);
+    assert.equal(workerRow.rows[0].worker_mode, 'local');
+    assert.equal(workerRow.rows[0].device_id, 'dev-live-mac');
 
     const rl1 = await client.query<{ res: { allowed: boolean; count: number; remaining: number } }>(
       `select public.tx_consume_rate_limit('live-test-key', 60000, 2) as res`,
@@ -446,6 +471,15 @@ test('Live PostgreSQL: migrations up/down, RLS cross-tenant isolation, and audit
       ['live-cloud-job-1'],
       'Cloud worker must claim only cloud/any jobs and never local jobs',
     );
+    const wrongDeviceClaim = await client.query<{ idempotency_key: string }>(
+      `select idempotency_key from public.tx_claim_background_jobs('live-other-local-w', 10, 30, $1, 'local', 'dev-other-mac', '["jobs","local_fs"]'::jsonb)`,
+      [orgA],
+    );
+    assert.deepEqual(
+      wrongDeviceClaim.rows.map((r) => r.idempotency_key),
+      [],
+      'Mismatched local device must not claim dev-live-mac job',
+    );
     const localClaim = await client.query<{ idempotency_key: string }>(
       `select idempotency_key from public.tx_claim_background_jobs('live-local-w', 10, 30, $1, 'local', 'dev-live-mac', '["jobs","local_fs"]'::jsonb)`,
       [orgA],
@@ -456,7 +490,23 @@ test('Live PostgreSQL: migrations up/down, RLS cross-tenant isolation, and audit
       'Matching local device worker with required capability must claim its local job',
     );
 
-    // Verify M5 migration 016: ArtCraft Creative Studio profile & starter defaults
+    // M4 crash recovery: simulate expired lease on a running job and reclaim by another worker
+    await client.query(
+      `insert into public.background_jobs
+         (organization_id, job_type, idempotency_key, correlation_id, status, attempts, lease_owner, lease_expires_at, execution_target)
+       values
+         ($1, 'audit.digest', 'live-stale-lease-job', 'corr-m4-crash', 'running', 1, 'crashed-worker', now() - interval '2 minutes', 'cloud')`,
+      [orgA],
+    );
+    const crashReclaim = await client.query<{ idempotency_key: string; attempts: number; lease_owner: string }>(
+      `select idempotency_key, attempts, lease_owner from public.tx_claim_background_jobs('recovery-worker', 10, 30, $1, 'cloud', null, '["jobs"]'::jsonb)`,
+      [orgA],
+    );
+    assert.equal(crashReclaim.rows[0]?.idempotency_key, 'live-stale-lease-job');
+    assert.equal(Number(crashReclaim.rows[0]?.attempts), 2);
+    assert.equal(crashReclaim.rows[0]?.lease_owner, 'recovery-worker');
+
+    // Verify M5 migration 016: ArtCraft Creative Studio profile, RBAC permissions, & starter defaults
     const artOwnerRes = await client.query<{ id: number }>(
       `insert into public.users (uid, email, display_name)
        values ('33333333-3333-4333-8333-333333333333', 'art-owner@live.test', 'ArtCraft Live Owner')
@@ -468,7 +518,7 @@ test('Live PostgreSQL: migrations up/down, RLS cross-tenant isolation, and audit
       `select public.tx_create_organization_with_defaults(
          'Live ArtCraft Studio', 'live-artcraft-studio', 'artcraft', '{}'::jsonb,
          $1, 'art-owner@live.test', '33333333-3333-4333-8333-333333333333', 'corr-m5-1', 'live-m5-evt-1',
-         '[{"key":"artcraft.read","scope":"artcraft","description":"read"},{"key":"artcraft.publish","scope":"artcraft","description":"publish"},{"key":"records.read","scope":"core","description":"read"}]'::jsonb
+         '[{"key":"artcraft.read","scope":"artcraft","description":"read"},{"key":"artcraft.create","scope":"artcraft","description":"create"},{"key":"artcraft.review","scope":"artcraft","description":"review"},{"key":"artcraft.publish","scope":"artcraft","description":"publish"},{"key":"records.read","scope":"core","description":"read"}]'::jsonb
        ) as payload`,
       [artOwnerUserId],
     );
@@ -486,7 +536,49 @@ test('Live PostgreSQL: migrations up/down, RLS cross-tenant isolation, and audit
     assert.equal(artStarterRes.rows[0]?.module_key, 'variation.artcraft');
     assert.equal(artStarterRes.rows[0]?.status, 'concept');
 
-    // Test all down migrations in reverse order, then re-apply up migrations
+    const artRolePerms = await client.query<{ role_key: string; perm_key: string }>(
+      `select r.key as role_key, p.key as perm_key
+         from public.roles r
+         join public.role_permissions rp on rp.role_id = r.id
+         join public.permissions p on p.id = rp.permission_id
+        where r.organization_id = $1
+          and p.key like 'artcraft.%'`,
+      [artOrgId],
+    );
+    const byRole = new Map<string, Set<string>>();
+    for (const row of artRolePerms.rows) {
+      if (!byRole.has(row.role_key)) byRole.set(row.role_key, new Set());
+      byRole.get(row.role_key)!.add(row.perm_key);
+    }
+    assert.equal(byRole.get('owner')?.has('artcraft.publish'), true);
+    assert.equal(byRole.get('operator')?.has('artcraft.create'), true);
+    assert.equal(byRole.get('operator')?.has('artcraft.review'), true);
+    assert.equal(byRole.get('operator')?.has('artcraft.publish') ?? false, false);
+    assert.equal(byRole.get('viewer')?.size ?? 0, 0);
+
+    // Test Phase-2 selective down migrations (016 -> 012), verify schema removal, and re-apply 012..016
+    const phase2UpFiles = upFiles.filter((f) => /^(012|013|014|015|016)_/.test(f));
+    const phase2DownFiles = phase2UpFiles
+      .slice()
+      .reverse()
+      .map((f) => f.replace(/\.sql$/, '.down.sql'));
+    for (const downFile of phase2DownFiles) {
+      const sql = await fs.readFile(path.join(migrationsDir, downFile), 'utf8');
+      await client.query(sql);
+    }
+    for (const droppedTbl of ['worker_nodes', 'rate_limit_buckets', 'paired_devices', 'sync_conflicts', 'ai_review_items']) {
+      const tblCheck = await client.query<{ exists: string | null }>(
+        `select to_regclass($1) as exists`,
+        [`public.${droppedTbl}`],
+      );
+      assert.equal(tblCheck.rows[0].exists, null, `${droppedTbl} must be dropped after 012-016 rollback`);
+    }
+    for (const file of phase2UpFiles) {
+      const sql = await fs.readFile(path.join(migrationsDir, file), 'utf8');
+      await client.query(sql);
+    }
+
+    // Test all down migrations in reverse order (016 -> 001), then re-apply all up migrations (001 -> 016)
     const downFiles = upFiles
       .slice()
       .reverse()

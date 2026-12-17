@@ -1,5 +1,5 @@
 # Local development stack:
-# - postgres: local PostgreSQL 16 with migrations 001..011 auto-applied (for SQL/RLS/backup verification)
+# - postgres: local PostgreSQL 16 with migrations 001..016 auto-applied (for SQL/RLS/backup verification)
 # - mailpit: local SMTP trap at http://localhost:8025
 # - api & worker: require SUPABASE_URL, SUPABASE_ANON_KEY, and SUPABASE_SERVICE_ROLE_KEY in .env
 #   (from Supabase Cloud or a self-hosted Supabase GoTrue + PostgREST deployment). Plain PostgreSQL alone
