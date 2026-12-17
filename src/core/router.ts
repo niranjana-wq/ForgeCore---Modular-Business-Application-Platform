@@ -291,7 +291,7 @@ const registerLimiter = createRateLimiter({
 
 const apiLimiter = createRateLimiter({
   windowMs: 60_000,
-  maxRequests: 180,
+  maxRequests: 600,
   keyPrefix: 'api-general',
 });
 

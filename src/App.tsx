@@ -1250,7 +1250,7 @@ export function App() {
         await logOut();
       }}
       primaryAction={
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-1.5 sm:gap-2">
           <OfflineIndicator
             isOffline={pwa.isOffline}
             queuedCount={queuedMutations.length}
@@ -1270,7 +1270,7 @@ export function App() {
             aria-label={t(locale, 'shell.language')}
             value={locale}
             onChange={(e) => setLocale(e.target.value as SupportedLocale)}
-            className="h-8 rounded-lg border border-[var(--fc-border)] bg-[var(--fc-surface)] px-2 text-xs font-medium text-[var(--fc-text)] outline-none"
+            className="h-8 max-w-[96px] rounded-lg border border-[var(--fc-border)] bg-[var(--fc-surface)] px-2 text-xs font-medium text-[var(--fc-text)] outline-none sm:max-w-none"
           >
             {(Object.keys(LOCALE_LABELS) as SupportedLocale[]).map((code) => (
               <option key={code} value={code}>

@@ -457,13 +457,20 @@ test('Live PostgreSQL: migrations up/down, RLS cross-tenant isolation, and audit
     );
 
     // Verify M5 migration 016: ArtCraft Creative Studio profile & starter defaults
+    const artOwnerRes = await client.query<{ id: number }>(
+      `insert into public.users (uid, email, display_name)
+       values ('33333333-3333-4333-8333-333333333333', 'art-owner@live.test', 'ArtCraft Live Owner')
+       on conflict (uid) do update set email = excluded.email
+       returning id`,
+    );
+    const artOwnerUserId = Number(artOwnerRes.rows[0].id);
     const artRes = await client.query<{ payload: { organization: { id: number; app_profile: string } } }>(
       `select public.tx_create_organization_with_defaults(
          'Live ArtCraft Studio', 'live-artcraft-studio', 'artcraft', '{}'::jsonb,
-         $1, 'art-owner@live.test', 'art-uid-1', 'corr-m5-1', 'live-m5-evt-1',
-         '[{"key":"artcraft.read","scope":"artcraft","description":"read"},{"key":"records.read","scope":"core","description":"read"}]'::jsonb
+         $1, 'art-owner@live.test', '33333333-3333-4333-8333-333333333333', 'corr-m5-1', 'live-m5-evt-1',
+         '[{"key":"artcraft.read","scope":"artcraft","description":"read"},{"key":"artcraft.publish","scope":"artcraft","description":"publish"},{"key":"records.read","scope":"core","description":"read"}]'::jsonb
        ) as payload`,
-      [ownerId],
+      [artOwnerUserId],
     );
     assert.equal(artRes.rows[0].payload.organization.app_profile, 'artcraft');
     const artOrgId = Number(artRes.rows[0].payload.organization.id);
@@ -472,6 +479,12 @@ test('Live PostgreSQL: migrations up/down, RLS cross-tenant isolation, and audit
       [artOrgId],
     );
     assert.equal(artModRes.rows[0]?.enabled, true);
+    const artStarterRes = await client.query<{ status: string; module_key: string }>(
+      `select status, module_key from public.tenant_records where organization_id = $1 limit 1`,
+      [artOrgId],
+    );
+    assert.equal(artStarterRes.rows[0]?.module_key, 'variation.artcraft');
+    assert.equal(artStarterRes.rows[0]?.status, 'concept');
 
     // Test all down migrations in reverse order, then re-apply up migrations
     const downFiles = upFiles

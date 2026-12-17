@@ -109,6 +109,10 @@ export function registerAiRoutes(tenantRouter: Router): void {
         sendApiError(res, 403, 'FORBIDDEN', 'Missing HRFlow write permission.', req.correlationId);
         return;
       }
+      if (targetModuleKey === 'variation.artcraft' && !perms.includes('artcraft.create')) {
+        sendApiError(res, 403, 'FORBIDDEN', 'Missing required permission "artcraft.create".', req.correlationId);
+        return;
+      }
 
       const { data: modRows } = await supabase
         .from('tenant_modules')
@@ -253,10 +257,12 @@ export function registerAiRoutes(tenantRouter: Router): void {
 
       const hasEmployeesRead = req.tenant!.permissions.includes('employees.read');
       const hasLeadsRead = req.tenant!.permissions.includes('leads.read');
+      const hasArtCraftRead = req.tenant!.permissions.includes('artcraft.read');
       const filtered = (rows ?? []).filter((r) => {
         const mod = String(r.target_module_key);
         if (mod === 'variation.hrflow' && !hasEmployeesRead) return false;
         if (mod === 'variation.leadflow' && !hasLeadsRead) return false;
+        if (mod === 'variation.artcraft' && !hasArtCraftRead) return false;
         return true;
       });
 

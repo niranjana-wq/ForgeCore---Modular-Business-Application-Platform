@@ -237,6 +237,54 @@ test('M5: ArtCraft studio organization lifecycle, stage transitions, RBAC, and A
     assert.equal(aiApproveBody.record.moduleKey, 'variation.artcraft');
     assert.equal(aiApproveBody.record.title, 'Solstice Blend Label Set');
     assert.equal(aiApproveBody.record.status, 'concept');
+
+    // Cross-milestone RBAC regression: viewer cannot leak variation.artcraft via GET /sync/pull or POST /ai/extract
+    const viewerPullRes = await fetch(`${baseUrl}/api/v1/tenants/sync/pull`, { headers: viewerHdrs });
+    assert.equal(viewerPullRes.status, 200);
+    const viewerPullBody = (await viewerPullRes.json()) as { records: { moduleKey: string }[] };
+    assert.equal(
+      viewerPullBody.records.some((r) => r.moduleKey === 'variation.artcraft'),
+      false,
+      'Viewer lacking artcraft.read must not receive variation.artcraft records in /sync/pull',
+    );
+
+    const viewerAiRes = await fetch(`${baseUrl}/api/v1/tenants/ai/extract`, {
+      method: 'POST',
+      headers: viewerHdrs,
+      body: JSON.stringify({
+        sourceType: 'text_note',
+        targetModuleKey: 'variation.artcraft',
+        textInput: 'Unauthorized brief attempt',
+      }),
+    });
+    assert.equal(viewerAiRes.status, 403);
+
+    // Offline sync/push create targeting variation.artcraft defaults status to 'concept'
+    const offlineArtSyncRes = await fetch(`${baseUrl}/api/v1/tenants/sync/push`, {
+      method: 'POST',
+      headers: opHdrs,
+      body: JSON.stringify({
+        deviceId: 'studio-ipad-1',
+        mutations: [
+          {
+            clientMutationId: 'mut-artcraft-offline-1',
+            operation: 'create',
+            moduleKey: 'variation.artcraft',
+            title: 'Offline Botanical Packaging Sketch',
+            dataJson: { medium: 'Print Packaging', dimensions: '1200x1200px' },
+          },
+        ],
+      }),
+    });
+    assert.equal(offlineArtSyncRes.status, 200);
+    const offlineArtBody = (await offlineArtSyncRes.json()) as {
+      applied: { record: { moduleKey: string; status: string } }[];
+      errors: unknown[];
+    };
+    assert.equal(offlineArtBody.errors.length, 0);
+    assert.equal(offlineArtBody.applied.length, 1);
+    assert.equal(offlineArtBody.applied[0].record.moduleKey, 'variation.artcraft');
+    assert.equal(offlineArtBody.applied[0].record.status, 'concept');
   } finally {
     await close();
   }

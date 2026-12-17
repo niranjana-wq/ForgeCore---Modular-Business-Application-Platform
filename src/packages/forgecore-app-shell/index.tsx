@@ -180,32 +180,34 @@ export const AppShell: React.FC<AppShellProps> = ({
       </aside>
 
       {/* Workspace Content Column */}
-      <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-8 border-b border-[var(--fc-border)] bg-[var(--fc-surface)]/90 px-6 backdrop-blur-sm">
-          <div className="flex items-center gap-3 min-w-0">
+      <div className="flex min-w-0 flex-1 flex-col overflow-x-clip">
+        <header className="sticky top-0 z-30 flex min-h-14 flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-[var(--fc-border)] bg-[var(--fc-surface)]/90 px-3 py-2 backdrop-blur-sm sm:flex-nowrap sm:gap-6 sm:px-6">
+          <div className="flex min-w-0 flex-1 items-center gap-2.5 sm:gap-3">
             <button
               type="button"
               onClick={() => setMobileOpen(true)}
               aria-label="Open navigation"
-              className="inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg border border-[var(--fc-border)] lg:hidden"
+              className="inline-flex min-h-[36px] min-w-[36px] shrink-0 items-center justify-center rounded-lg border border-[var(--fc-border)] lg:hidden"
             >
               <Menu className="h-4 w-4" />
             </button>
-            <div className="flex items-center gap-2 text-sm whitespace-nowrap truncate">
-              <span className="text-[var(--fc-muted)]">
+            <div className="flex min-w-0 items-center gap-2 truncate text-sm whitespace-nowrap">
+              <span className="truncate text-[var(--fc-muted)]">
                 {activeMembership?.organizationName ?? brandName}
               </span>
-              <span className="text-[var(--fc-muted)]/60" aria-hidden="true">
+              <span className="shrink-0 text-[var(--fc-muted)]/60" aria-hidden="true">
                 /
               </span>
-              <span className="font-semibold text-[var(--fc-text)]">{sectionLabel}</span>
+              <span className="truncate font-semibold text-[var(--fc-text)]">{sectionLabel}</span>
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">{primaryAction}</div>
+          <div className="flex max-w-full flex-wrap items-center justify-end gap-1.5 sm:shrink-0 sm:gap-2">
+            {primaryAction}
+          </div>
         </header>
 
-        <main className="mx-auto w-full max-w-[1200px] flex-1 px-4 py-5 pb-20 md:px-6 md:py-7 lg:pb-7">
+        <main className="mx-auto w-full min-w-0 max-w-[1200px] flex-1 px-4 py-5 pb-20 md:px-6 md:py-7 lg:pb-7">
           {children}
         </main>
 

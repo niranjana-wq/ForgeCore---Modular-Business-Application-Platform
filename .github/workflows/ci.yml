@@ -99,7 +99,7 @@ jobs:
           PERM_COUNT="$(psql "$RESTORE_URL" -tAc "SELECT count(*) FROM public.permissions WHERE organization_id IS NULL;")"
           ORG_COUNT="$(psql "$RESTORE_URL" -tAc "SELECT count(*) FROM public.organizations;")"
           echo "Restored counts: migrations=$MIG_COUNT permissions=$PERM_COUNT orgs=$ORG_COUNT"
-          [ "$MIG_COUNT" -ge 11 ] && [ "$PERM_COUNT" -ge 19 ] && [ "$ORG_COUNT" -ge 2 ]
+          [ "$MIG_COUNT" -ge 16 ] && [ "$PERM_COUNT" -ge 23 ] && [ "$ORG_COUNT" -ge 2 ]
       - name: Verify Playwright E2E tests
         run: |
           npx playwright install chromium

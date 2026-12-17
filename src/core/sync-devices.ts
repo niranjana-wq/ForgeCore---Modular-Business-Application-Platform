@@ -82,6 +82,7 @@ function formatRecordRow(r: Record<string, unknown>) {
 function defaultInitialStatus(moduleKey: string): string {
   if (moduleKey === 'variation.leadflow') return 'new';
   if (moduleKey === 'variation.hrflow') return 'submitted';
+  if (moduleKey === 'variation.artcraft') return 'concept';
   return 'open';
 }
 
@@ -526,6 +527,7 @@ export function registerSyncAndDeviceRoutes(tenantRouter: Router): void {
 
       const hasEmployeesRead = req.tenant!.permissions.includes('employees.read');
       const hasLeadsRead = req.tenant!.permissions.includes('leads.read');
+      const hasArtCraftRead = req.tenant!.permissions.includes('artcraft.read');
 
       let query = supabase
         .from('tenant_records')
@@ -548,6 +550,9 @@ export function registerSyncAndDeviceRoutes(tenantRouter: Router): void {
       if (!hasLeadsRead) {
         query = query.neq('module_key', 'variation.leadflow');
       }
+      if (!hasArtCraftRead) {
+        query = query.neq('module_key', 'variation.artcraft');
+      }
 
       const [recRes, modRes, confRes] = await Promise.all([
         query,
@@ -564,7 +569,8 @@ export function registerSyncAndDeviceRoutes(tenantRouter: Router): void {
       const filteredRows = (recRes.data ?? []).filter(
         (r) =>
           (hasEmployeesRead || String(r.module_key) !== 'variation.hrflow') &&
-          (hasLeadsRead || String(r.module_key) !== 'variation.leadflow'),
+          (hasLeadsRead || String(r.module_key) !== 'variation.leadflow') &&
+          (hasArtCraftRead || String(r.module_key) !== 'variation.artcraft'),
       );
 
       const hasMore = filteredRows.length > limit;
@@ -1088,11 +1094,13 @@ export function registerSyncAndDeviceRoutes(tenantRouter: Router): void {
 
       const hasEmployeesRead = req.tenant!.permissions.includes('employees.read');
       const hasLeadsRead = req.tenant!.permissions.includes('leads.read');
+      const hasArtCraftRead = req.tenant!.permissions.includes('artcraft.read');
       const filtered = (rows ?? []).filter((row) => {
         const srv = (row.server_payload_json ?? {}) as Record<string, unknown>;
         const modKey = String(srv.moduleKey ?? '');
         if (modKey === 'variation.hrflow' && !hasEmployeesRead) return false;
         if (modKey === 'variation.leadflow' && !hasLeadsRead) return false;
+        if (modKey === 'variation.artcraft' && !hasArtCraftRead) return false;
         return true;
       });
 

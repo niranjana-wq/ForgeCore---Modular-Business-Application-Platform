@@ -165,6 +165,7 @@ export async function extractStructuredRecord(
 ): Promise<ExtractStructuredResult> {
   const trace = getActiveTraceContext();
   const startedAt = Date.now();
+  let spanStatus: 'ok' | 'error' = 'ok';
 
   try {
     if (testExtractorOverride) {
@@ -280,13 +281,16 @@ export async function extractStructuredRecord(
     });
     const parsed = JSON.parse((interaction.output_text || '{}').trim()) as Record<string, unknown>;
     return sanitizeExtracted(parsed, req.moduleSpec, noteText, 'gemini-4-hydrogen');
+  } catch (err) {
+    spanStatus = 'error';
+    throw err;
   } finally {
     if (trace) {
       recordTelemetrySpan({
         traceId: trace.traceId,
         name: `ai.extract.${req.sourceType}`,
         kind: 'client',
-        status: 'ok',
+        status: spanStatus,
         startTimeMs: startedAt,
         durationMs: Math.max(1, Date.now() - startedAt),
         attributes: {
