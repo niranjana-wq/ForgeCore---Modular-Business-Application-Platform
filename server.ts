@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import http from 'node:http';
 import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,6 +16,7 @@ const HOST = config.HOST;
 
 async function startServer() {
   const app = createApiApp();
+  const httpServer = http.createServer(app);
 
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.join(__dirname, 'dist');
@@ -24,14 +26,18 @@ async function startServer() {
     });
   } else {
     const { createServer: createViteServer } = await import('vite');
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: hmrDisabled ? false : { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, HOST, () => {
+  httpServer.listen(PORT, HOST, () => {
     console.log(`ForgeCore server listening on http://${HOST}:${PORT}`);
     if (config.inProcessOutboxSweepEnabled) {
       const outboxTimer = setInterval(() => {

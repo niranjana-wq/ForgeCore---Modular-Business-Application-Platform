@@ -251,6 +251,41 @@ export async function runWithSpan<T>(
   }
 }
 
+export function recordTelemetrySpan(input: {
+  traceId: string;
+  parentSpanId?: string | null;
+  name: string;
+  kind?: string;
+  status: 'ok' | 'error';
+  startTimeMs: number;
+  durationMs: number;
+  attributes?: Record<string, string | number | boolean>;
+}): void {
+  const active = getActiveTraceContext();
+  const span: RecordedSpan = {
+    traceId: input.traceId,
+    spanId: randomSpanId(),
+    parentSpanId: input.parentSpanId ?? active?.spanId ?? null,
+    name: input.name,
+    startTimeUnixNano: (BigInt(Math.max(0, Math.round(input.startTimeMs))) * 1_000_000n).toString(),
+    endTimeUnixNano: (
+      BigInt(Math.max(0, Math.round(input.startTimeMs + Math.max(0, input.durationMs)))) * 1_000_000n
+    ).toString(),
+    durationMs: input.durationMs,
+    status: input.status,
+    attributes: {
+      ...(input.kind ? { 'span.kind': input.kind } : {}),
+      ...(active ? { 'forgecore.correlation_id': active.correlationId } : {}),
+      ...(input.attributes ?? {}),
+    },
+  };
+  recentSpans.push(span);
+  if (recentSpans.length > MAX_RECENT_SPANS) {
+    recentSpans.shift();
+  }
+  maybeExportOtlpSpan(span);
+}
+
 export function getRecentSpans(): RecordedSpan[] {
   return [...recentSpans];
 }
@@ -296,6 +331,9 @@ export interface OperationalMetricsSnapshot {
       hostname: string;
       pid: number;
       status: string;
+      workerMode: string;
+      deviceId: string | null;
+      capabilities: Record<string, unknown>;
       stale: boolean;
       lastHeartbeatAt: string;
       jobsCompleted: number;
@@ -424,6 +462,12 @@ export async function collectOperationalMetrics(): Promise<OperationalMetricsSna
         hostname: String(w.hostname ?? ''),
         pid: Number(w.pid ?? 0),
         status,
+        workerMode: String(w.worker_mode ?? 'cloud'),
+        deviceId: w.device_id ? String(w.device_id) : null,
+        capabilities:
+          w.capabilities_json && typeof w.capabilities_json === 'object'
+            ? (w.capabilities_json as Record<string, unknown>)
+            : {},
         stale,
         lastHeartbeatAt: hbIso,
         jobsCompleted: Number(w.jobs_completed ?? 0),

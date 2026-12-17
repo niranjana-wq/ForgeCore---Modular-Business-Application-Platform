@@ -40,6 +40,8 @@ import type { TenantQuotas, VariationFieldSpec } from './apps/variations/registr
 import {
   forgeCoreClient,
   ForgeCoreApiError,
+  type AiReviewItem,
+  type AiSourceType,
   type AuditLogEntry,
   type BackgroundJobEntry,
   type EmailProviderInfo,
@@ -57,6 +59,7 @@ import {
   type TenantApiKey,
   type TenantModule,
   type TenantRecord,
+  type WorkerNodeEntry,
 } from './packages/forgecore-api-client/index.ts';
 import { Button, ErrorBanner, LoadingRows, NoticeBanner } from './packages/forgecore-ui/index.tsx';
 import { AppShell, type ShellNavItem } from './packages/forgecore-app-shell/index.tsx';
@@ -155,8 +158,12 @@ export function App() {
   const [securityResult, setSecurityResult] = useState<SecurityCheckResult | null>(null);
   const [pairedDevices, setPairedDevices] = useState<PairedDevice[]>([]);
   const [syncConflicts, setSyncConflicts] = useState<SyncConflict[]>([]);
+  const [syncMigrationRequired, setSyncMigrationRequired] = useState(false);
   const [queuedMutations, setQueuedMutations] = useState<QueuedOfflineMutation[]>([]);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [aiReviews, setAiReviews] = useState<AiReviewItem[]>([]);
+  const [aiMigrationRequired, setAiMigrationRequired] = useState(false);
+  const [workerNodes, setWorkerNodes] = useState<WorkerNodeEntry[]>([]);
 
   const pwa = usePwaStatus();
   const localDeviceId = useMemo(() => getOrCreateLocalDeviceId(), []);
@@ -259,20 +266,33 @@ export function App() {
           forgeCoreClient.getRecords(),
         ]);
 
-        const [auditRes, outboxRes, jobsRes, notifRes, prefsRes, intRes, apiKeysRes, devicesRes, conflictsRes] =
-          await Promise.all([
-            forgeCoreClient.getAuditLogs().catch(() => ({ auditLogs: [] })),
-            forgeCoreClient.getOutbox().catch(() => ({ events: [] })),
-            forgeCoreClient.getJobs().catch(() => ({ jobs: [], migrationRequired: false })),
-            forgeCoreClient.getNotifications().catch(() => ({ notifications: [], emailProvider: undefined })),
-            forgeCoreClient
-              .getNotificationPreferences()
-              .catch(() => ({ preferences: [], migrationRequired: false })),
-            forgeCoreClient.getIntegrations().catch(() => ({ integrations: [] })),
-            forgeCoreClient.getApiKeys().catch(() => ({ apiKeys: [], migrationRequired: false })),
-            forgeCoreClient.getDevices().catch(() => ({ devices: [] })),
-            forgeCoreClient.getSyncConflicts('open').catch(() => ({ conflicts: [] })),
-          ]);
+        const [
+          auditRes,
+          outboxRes,
+          jobsRes,
+          notifRes,
+          prefsRes,
+          intRes,
+          apiKeysRes,
+          devicesRes,
+          conflictsRes,
+          aiReviewsRes,
+          workersRes,
+        ] = await Promise.all([
+          forgeCoreClient.getAuditLogs().catch(() => ({ auditLogs: [] })),
+          forgeCoreClient.getOutbox().catch(() => ({ events: [] })),
+          forgeCoreClient.getJobs().catch(() => ({ jobs: [], migrationRequired: false })),
+          forgeCoreClient.getNotifications().catch(() => ({ notifications: [], emailProvider: undefined })),
+          forgeCoreClient
+            .getNotificationPreferences()
+            .catch(() => ({ preferences: [], migrationRequired: false })),
+          forgeCoreClient.getIntegrations().catch(() => ({ integrations: [] })),
+          forgeCoreClient.getApiKeys().catch(() => ({ apiKeys: [], migrationRequired: false })),
+          forgeCoreClient.getDevices().catch(() => ({ devices: [], migrationRequired: false })),
+          forgeCoreClient.getSyncConflicts('open').catch(() => ({ conflicts: [], migrationRequired: false })),
+          forgeCoreClient.getAiReviews('all').catch(() => ({ reviewItems: [], migrationRequired: false })),
+          forgeCoreClient.getWorkers().catch(() => ({ workers: { nodes: [] } })),
+        ]);
 
         setMembers(membersRes.memberships);
         setRoles(rolesRes.roles);
@@ -292,6 +312,10 @@ export function App() {
         setApiKeysMigrationRequired(apiKeysRes.migrationRequired);
         setPairedDevices(devicesRes.devices);
         setSyncConflicts(conflictsRes.conflicts);
+        setSyncMigrationRequired(Boolean(devicesRes.migrationRequired || conflictsRes.migrationRequired));
+        setAiReviews(aiReviewsRes.reviewItems);
+        setAiMigrationRequired(Boolean(aiReviewsRes.migrationRequired));
+        setWorkerNodes(workersRes.workers?.nodes ?? []);
 
         const syncedAt = new Date().toISOString();
         setLastSyncedAt(syncedAt);
@@ -886,6 +910,60 @@ export function App() {
     }
   };
 
+  const handleExtractAiCapture = async (payload: {
+    sourceType: AiSourceType;
+    targetModuleKey: string;
+    filename?: string;
+    mimeType?: string;
+    contentBase64?: string;
+    textInput?: string;
+  }) => {
+    setErrorState(null);
+    try {
+      await forgeCoreClient.extractAiCapture(payload);
+      if (activeOrgId) await loadTenantBundle(activeOrgId);
+      setNoticeState({
+        tone: 'info',
+        message: 'AI extraction complete and queued for human review.',
+      });
+      return true;
+    } catch (err) {
+      handleApiError(err);
+      return false;
+    }
+  };
+
+  const handleApproveAiReview = async (
+    reviewId: number,
+    payload?: { title?: string; status?: string },
+  ) => {
+    setErrorState(null);
+    try {
+      const res = await forgeCoreClient.approveAiReview(reviewId, payload);
+      if (activeOrgId) await loadTenantBundle(activeOrgId);
+      setNoticeState({
+        tone: 'success',
+        message: `Approved AI capture #${reviewId} into record #${res.record.id}.`,
+      });
+    } catch (err) {
+      handleApiError(err);
+    }
+  };
+
+  const handleRejectAiReview = async (reviewId: number, reviewNote?: string) => {
+    setErrorState(null);
+    try {
+      await forgeCoreClient.rejectAiReview(reviewId, { reviewNote });
+      if (activeOrgId) await loadTenantBundle(activeOrgId);
+      setNoticeState({
+        tone: 'info',
+        message: `AI capture #${reviewId} rejected.`,
+      });
+    } catch (err) {
+      handleApiError(err);
+    }
+  };
+
   const handleDispatchOutbox = async (simulateFailure: boolean) => {
     try {
       await forgeCoreClient.dispatchOutbox(simulateFailure);
@@ -904,7 +982,13 @@ export function App() {
     }
   };
 
-  const handleEnqueueJob = async (payload: { jobType: string; runImmediately?: boolean }) => {
+  const handleEnqueueJob = async (payload: {
+    jobType: string;
+    executionTarget?: 'any' | 'cloud' | 'local';
+    targetDeviceId?: string;
+    requiredCapabilities?: string[];
+    runImmediately?: boolean;
+  }) => {
     try {
       await forgeCoreClient.enqueueJob(payload);
       if (activeOrgId) await loadTenantBundle(activeOrgId);
@@ -1310,6 +1394,11 @@ export function App() {
             onUpdateRecord={handleUpdateRecord}
             onUpdateRecordStatus={handleUpdateRecordStatus}
             onDeleteRecord={handleDeleteRecord}
+            aiReviews={aiReviews}
+            aiMigrationRequired={aiMigrationRequired}
+            onExtractAiCapture={handleExtractAiCapture}
+            onApproveAiReview={handleApproveAiReview}
+            onRejectAiReview={handleRejectAiReview}
           />
         ) : activeNav === 'sync' ? (
           <SyncDevicesView
@@ -1319,6 +1408,7 @@ export function App() {
             queuedMutations={queuedMutations}
             conflicts={syncConflicts}
             devices={pairedDevices}
+            migrationRequired={syncMigrationRequired}
             onSyncNow={handleSyncNow}
             onDiscardQueuedMutation={handleDiscardQueuedMutation}
             onResolveConflict={handleResolveConflict}
@@ -1332,6 +1422,8 @@ export function App() {
             events={outbox}
             jobs={jobs}
             jobsMigrationRequired={jobsMigrationRequired}
+            workers={workerNodes}
+            pairedDevices={pairedDevices}
             notifications={notifications}
             emailProvider={emailProvider}
             notificationPreferences={notificationPreferences}

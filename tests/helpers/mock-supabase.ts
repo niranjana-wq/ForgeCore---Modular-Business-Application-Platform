@@ -89,6 +89,9 @@ export class InMemorySupabase {
     }
     if (table === 'background_jobs') {
       out.status = out.status ?? 'queued';
+      out.execution_target = out.execution_target ?? 'any';
+      out.target_device_id = out.target_device_id ?? null;
+      out.required_capabilities = out.required_capabilities ?? [];
       out.attempts = out.attempts ?? 0;
       out.max_attempts = out.max_attempts ?? 5;
       out.scheduled_at = out.scheduled_at ?? now;
@@ -510,6 +513,9 @@ export class InMemorySupabase {
           'employees.read',
           'leave.request',
           'attendance.record',
+          'artcraft.read',
+          'artcraft.create',
+          'artcraft.review',
         ]);
 
         for (const perm of this.tables.permissions) {
@@ -552,25 +558,37 @@ export class InMemorySupabase {
           enabled: appProfile === 'hrflow',
           config_json: { label: 'HRFlow Variation' },
         });
+        this.txInsert('tenant_modules', {
+          organization_id: orgId,
+          module_key: 'variation.artcraft',
+          enabled: appProfile === 'artcraft',
+          config_json: { label: 'ArtCraft Creative Studio' },
+        });
 
         const starterModule =
           appProfile === 'leadflow'
             ? 'variation.leadflow'
             : appProfile === 'hrflow'
               ? 'variation.hrflow'
-              : 'core.records';
+              : appProfile === 'artcraft'
+                ? 'variation.artcraft'
+                : 'core.records';
         const starterTitle =
           appProfile === 'leadflow'
             ? 'HVAC Estimate — Northside Plaza'
             : appProfile === 'hrflow'
               ? 'Employee Onboarding — Engineering'
-              : 'Baseline Tenant Record';
+              : appProfile === 'artcraft'
+                ? 'Brand Identity System — Horizon Atelier'
+                : 'Baseline Tenant Record';
         const starterStatus =
           appProfile === 'leadflow'
             ? 'new'
             : appProfile === 'hrflow'
               ? 'submitted'
-              : 'active';
+              : appProfile === 'artcraft'
+                ? 'concept'
+                : 'active';
 
         const starterRec = this.txInsert('tenant_records', {
           organization_id: orgId,
@@ -831,6 +849,19 @@ export class InMemorySupabase {
         const leaseSeconds = Math.max(5, Number(params.p_lease_seconds ?? 30));
         const orgFilter =
           params.p_organization_id != null ? Number(params.p_organization_id) : null;
+        const workerMode =
+          params.p_worker_mode === 'local'
+            ? 'local'
+            : params.p_worker_mode != null
+              ? 'cloud'
+              : null;
+        const deviceId =
+          typeof params.p_device_id === 'string' && params.p_device_id.trim()
+            ? params.p_device_id.trim()
+            : null;
+        const workerCaps = Array.isArray(params.p_capabilities)
+          ? new Set(params.p_capabilities.map((c) => String(c).trim().toLowerCase()).filter(Boolean))
+          : null;
         const nowMs = Date.now();
         const nowIso = new Date(nowMs).toISOString();
         const leaseExpiresAt = new Date(nowMs + leaseSeconds * 1000).toISOString();
@@ -838,6 +869,23 @@ export class InMemorySupabase {
         const eligible = this.tables.background_jobs
           .filter((j) => {
             if (orgFilter !== null && Number(j.organization_id) !== orgFilter) return false;
+            const jobTarget = String(j.execution_target ?? 'any');
+            if (workerMode !== null && jobTarget !== 'any' && jobTarget !== workerMode) {
+              return false;
+            }
+            const jobTargetDevice =
+              typeof j.target_device_id === 'string' && j.target_device_id.trim()
+                ? j.target_device_id.trim()
+                : null;
+            if (jobTargetDevice && jobTargetDevice !== deviceId) {
+              return false;
+            }
+            const reqCaps = Array.isArray(j.required_capabilities)
+              ? j.required_capabilities.map((c) => String(c).trim().toLowerCase()).filter(Boolean)
+              : [];
+            if (reqCaps.length > 0 && (!workerCaps || !reqCaps.every((c) => workerCaps.has(c)))) {
+              return false;
+            }
             const st = String(j.status);
             if (st === 'queued' || st === 'failed') {
               if (!j.scheduled_at) return true;
@@ -937,10 +985,18 @@ export class InMemorySupabase {
         const outboxDoneDelta = Math.max(0, Number(params.p_outbox_completed_delta ?? 0));
         const outboxFailDelta = Math.max(0, Number(params.p_outbox_failed_delta ?? 0));
 
+        const workerMode = params.p_worker_mode === 'local' ? 'local' : 'cloud';
+        const deviceId =
+          typeof params.p_device_id === 'string' && params.p_device_id.trim()
+            ? params.p_device_id.trim()
+            : null;
+
         if (existing) {
           existing.hostname = String(params.p_hostname ?? existing.hostname ?? '');
           existing.pid = Number(params.p_pid ?? existing.pid ?? 0);
           existing.status = String(params.p_status ?? existing.status ?? 'online');
+          existing.worker_mode = workerMode;
+          existing.device_id = deviceId;
           existing.capabilities_json = params.p_capabilities_json ?? existing.capabilities_json ?? {};
           existing.poll_interval_ms = Number(params.p_poll_interval_ms ?? existing.poll_interval_ms ?? 5000);
           existing.lease_seconds = Number(params.p_lease_seconds ?? existing.lease_seconds ?? 30);
@@ -958,6 +1014,8 @@ export class InMemorySupabase {
           hostname: String(params.p_hostname ?? ''),
           pid: Number(params.p_pid ?? 0),
           status: String(params.p_status ?? 'online'),
+          worker_mode: workerMode,
+          device_id: deviceId,
           capabilities_json: params.p_capabilities_json ?? {},
           poll_interval_ms: Number(params.p_poll_interval_ms ?? 5000),
           lease_seconds: Number(params.p_lease_seconds ?? 30),

@@ -20,6 +20,7 @@ import {
   resolveTenantContext,
 } from './tenancy.ts';
 import { createOrganizationTransaction } from './bootstrap.ts';
+import { isMissingMigrationTableError } from './db-errors.ts';
 import { recordAuditEvent } from './audit.ts';
 import {
   dispatchOutboxForOrganization,
@@ -36,7 +37,9 @@ import { mergeVariationCatalog, resolveTenantQuotas } from '../apps/variations/r
 import { collectOperationalMetrics, getActiveTraceContext } from './telemetry.ts';
 import { canTransitionLeadStage, type LeadStage } from '../../apps/leadflow/src/index.ts';
 import { canTransitionLeaveStatus, type LeaveRequestStatus } from '../../apps/hrflow/src/index.ts';
+import { canTransitionArtCraftStage, type ArtCraftStage } from '../../apps/artcraft/src/index.ts';
 import { registerSyncAndDeviceRoutes } from './sync-devices.ts';
+import { registerAiRoutes } from './ai-routes.ts';
 
 function parseCursorId(rawCursor: unknown): number | null | 'INVALID' {
   if (rawCursor === undefined || rawCursor === null) return null;
@@ -96,16 +99,6 @@ function formatNotificationRow(n: Record<string, unknown>) {
     traceId: n.trace_id ? String(n.trace_id) : null,
     createdAt: String(n.created_at),
   };
-}
-
-function isMissingMigrationTableError(err: { code?: string; message?: string } | null | undefined): boolean {
-  if (!err) return false;
-  return (
-    err.code === '42P01' ||
-    err.code === 'PGRST205' ||
-    err.code === '42703' ||
-    /does not exist|schema cache/i.test(err.message ?? '')
-  );
 }
 
 async function isRecipientUnsubscribed(
@@ -1865,7 +1858,7 @@ tenantRouter.delete('/modules/:moduleKey', requirePermission('orgs.manage'), asy
     const orgId = req.tenant!.organizationId;
     const moduleKey = String(req.params.moduleKey ?? '').trim();
 
-    if (['core.records', 'variation.leadflow', 'variation.hrflow'].includes(moduleKey)) {
+    if (['core.records', 'variation.leadflow', 'variation.hrflow', 'variation.artcraft'].includes(moduleKey)) {
       sendApiError(
         res,
         400,
@@ -2054,6 +2047,7 @@ tenantRouter.get('/records', requirePermission('records.read'), async (req: Auth
 
     const hasEmployeesRead = req.tenant!.permissions.includes('employees.read');
     const hasLeadsRead = req.tenant!.permissions.includes('leads.read');
+    const hasArtCraftRead = req.tenant!.permissions.includes('artcraft.read');
     if (moduleKey === 'variation.hrflow' && !hasEmployeesRead) {
       sendApiError(
         res,
@@ -2070,6 +2064,16 @@ tenantRouter.get('/records', requirePermission('records.read'), async (req: Auth
         403,
         'FORBIDDEN',
         'Missing required permission "leads.read" to view LeadFlow records.',
+        req.correlationId,
+      );
+      return;
+    }
+    if (moduleKey === 'variation.artcraft' && !hasArtCraftRead) {
+      sendApiError(
+        res,
+        403,
+        'FORBIDDEN',
+        'Missing required permission "artcraft.read" to view ArtCraft studio projects.',
         req.correlationId,
       );
       return;
@@ -2097,6 +2101,9 @@ tenantRouter.get('/records', requirePermission('records.read'), async (req: Auth
     if (!hasLeadsRead) {
       query = query.neq('module_key', 'variation.leadflow');
     }
+    if (!hasArtCraftRead) {
+      query = query.neq('module_key', 'variation.artcraft');
+    }
     if (!q) {
       query = query.limit(limit + 1);
     } else {
@@ -2110,6 +2117,7 @@ tenantRouter.get('/records', requirePermission('records.read'), async (req: Auth
       .filter((r) => !r.deleted_at)
       .filter((r) => hasEmployeesRead || String(r.module_key) !== 'variation.hrflow')
       .filter((r) => hasLeadsRead || String(r.module_key) !== 'variation.leadflow')
+      .filter((r) => hasArtCraftRead || String(r.module_key) !== 'variation.artcraft')
       .map((r) => ({
         id: Number(r.id),
         organizationId: Number(r.organization_id),
@@ -2169,7 +2177,9 @@ tenantRouter.post('/records', requirePermission('records.write'), async (req: Au
           ? 'new'
           : moduleKey === 'variation.hrflow'
             ? 'submitted'
-            : 'open';
+            : moduleKey === 'variation.artcraft'
+              ? 'concept'
+              : 'open';
     const dataJson =
       req.body?.dataJson && typeof req.body.dataJson === 'object' ? (req.body.dataJson as Record<string, unknown>) : {};
 
@@ -2222,6 +2232,20 @@ tenantRouter.post('/records', requirePermission('records.write'), async (req: Au
       }
       if ((status === 'approved' || status === 'rejected') && !perms.includes('leave.approve')) {
         sendApiError(res, 403, 'FORBIDDEN', 'Missing required permission "leave.approve".', req.correlationId);
+        return;
+      }
+    }
+    if (moduleKey === 'variation.artcraft') {
+      if (!perms.includes('artcraft.create')) {
+        sendApiError(res, 403, 'FORBIDDEN', 'Missing required permission "artcraft.create".', req.correlationId);
+        return;
+      }
+      if (status === 'client_review' && !perms.includes('artcraft.review')) {
+        sendApiError(res, 403, 'FORBIDDEN', 'Missing required permission "artcraft.review".', req.correlationId);
+        return;
+      }
+      if ((status === 'approved' || status === 'archived') && !perms.includes('artcraft.publish')) {
+        sendApiError(res, 403, 'FORBIDDEN', 'Missing required permission "artcraft.publish".', req.correlationId);
         return;
       }
     }
@@ -2489,6 +2513,36 @@ tenantRouter.patch('/records/:recordId', requirePermission('records.write'), asy
       }
     }
 
+    if (previous.module_key === 'variation.artcraft') {
+      if (status && status === 'client_review' && status !== previous.status && !perms.includes('artcraft.review')) {
+        sendApiError(res, 403, 'FORBIDDEN', 'Missing required permission "artcraft.review".', req.correlationId);
+        return;
+      }
+      if (
+        status &&
+        (status === 'approved' || status === 'archived') &&
+        status !== previous.status &&
+        !perms.includes('artcraft.publish')
+      ) {
+        sendApiError(res, 403, 'FORBIDDEN', 'Missing required permission "artcraft.publish".', req.correlationId);
+        return;
+      }
+      if (
+        !perms.includes('artcraft.create') &&
+        !perms.includes('artcraft.review') &&
+        !perms.includes('artcraft.publish')
+      ) {
+        sendApiError(
+          res,
+          403,
+          'FORBIDDEN',
+          'Missing ArtCraft write permission ("artcraft.create", "artcraft.review", or "artcraft.publish").',
+          req.correlationId,
+        );
+        return;
+      }
+    }
+
     if (status) {
       const moduleSpec = await getModuleAllowedStatuses(supabase, orgId, String(previous.module_key));
       if (moduleSpec && !moduleSpec.statuses.includes(status)) {
@@ -2524,6 +2578,19 @@ tenantRouter.patch('/records/:recordId', requirePermission('records.write'), asy
             422,
             'INVALID_TRANSITION',
             `Invalid HRFlow leave transition from "${String(previous.status)}" to "${status}".`,
+            req.correlationId,
+          );
+          return;
+        }
+        if (
+          previous.module_key === 'variation.artcraft' &&
+          !canTransitionArtCraftStage(previous.status as ArtCraftStage, status as ArtCraftStage)
+        ) {
+          sendApiError(
+            res,
+            422,
+            'INVALID_TRANSITION',
+            `Invalid ArtCraft stage transition from "${String(previous.status)}" to "${status}".`,
             req.correlationId,
           );
           return;
@@ -2683,6 +2750,10 @@ tenantRouter.delete('/records/:recordId', requirePermission('records.write'), as
         'Missing required permission "employees.write" or "leave.approve".',
         req.correlationId,
       );
+      return;
+    }
+    if (previous.module_key === 'variation.artcraft' && !perms.includes('artcraft.publish')) {
+      sendApiError(res, 403, 'FORBIDDEN', 'Missing required permission "artcraft.publish".', req.correlationId);
       return;
     }
 
@@ -2891,7 +2962,31 @@ tenantRouter.post('/outbox/:id/retry', requirePermission('jobs.dispatch'), async
   }
 });
 
-// Durable Background Jobs API (backed by 003_lifecycle_jobs_and_dlq.sql)
+function formatBackgroundJobRow(j: Record<string, unknown>, fallbackTraceId?: string | null) {
+  const reqCaps = Array.isArray(j.required_capabilities)
+    ? j.required_capabilities.map((c) => String(c))
+    : [];
+  return {
+    id: String(j.id),
+    organizationId: Number(j.organization_id),
+    jobType: String(j.job_type),
+    idempotencyKey: String(j.idempotency_key),
+    executionTarget: String(j.execution_target ?? 'any') as 'any' | 'cloud' | 'local',
+    targetDeviceId: j.target_device_id ? String(j.target_device_id) : null,
+    requiredCapabilities: reqCaps,
+    status: String(j.status),
+    attempts: Number(j.attempts),
+    maxAttempts: Number(j.max_attempts),
+    leaseOwner: j.lease_owner ? String(j.lease_owner) : null,
+    lastError: j.last_error ? String(j.last_error) : null,
+    traceId: j.trace_id ? String(j.trace_id) : (fallbackTraceId ?? null),
+    scheduledAt: String(j.scheduled_at),
+    completedAt: j.completed_at ? String(j.completed_at) : null,
+    createdAt: String(j.created_at),
+  };
+}
+
+// Durable Background Jobs API (backed by 003_lifecycle_jobs_and_dlq.sql + 015_m4_worker_routing.sql)
 tenantRouter.get(
   '/jobs',
   requireAnyPermission('jobs.dispatch', 'audit.read'),
@@ -2899,12 +2994,31 @@ tenantRouter.get(
   try {
     const supabase = getSupabaseAdmin();
     const orgId = req.tenant!.organizationId;
-    const { data: rows, error } = await supabase
+    const executionTargetFilter =
+      typeof req.query.executionTarget === 'string' &&
+      ['any', 'cloud', 'local'].includes(req.query.executionTarget.trim())
+        ? req.query.executionTarget.trim()
+        : null;
+    const statusFilter =
+      typeof req.query.status === 'string' && req.query.status.trim()
+        ? req.query.status.trim()
+        : null;
+
+    let query = supabase
       .from('background_jobs')
       .select('*')
       .eq('organization_id', orgId)
       .order('created_at', { ascending: false })
       .limit(50);
+
+    if (executionTargetFilter) {
+      query = query.eq('execution_target', executionTargetFilter);
+    }
+    if (statusFilter) {
+      query = query.eq('status', statusFilter);
+    }
+
+    const { data: rows, error } = await query;
 
     if (error) {
       if (isMissingMigrationTableError(error)) {
@@ -2915,20 +3029,7 @@ tenantRouter.get(
     }
 
     res.json({
-      jobs: (rows ?? []).map((j) => ({
-        id: String(j.id),
-        organizationId: Number(j.organization_id),
-        jobType: String(j.job_type),
-        idempotencyKey: String(j.idempotency_key),
-        status: String(j.status),
-        attempts: Number(j.attempts),
-        maxAttempts: Number(j.max_attempts),
-        leaseOwner: j.lease_owner ? String(j.lease_owner) : null,
-        lastError: j.last_error ? String(j.last_error) : null,
-        scheduledAt: String(j.scheduled_at),
-        completedAt: j.completed_at ? String(j.completed_at) : null,
-        createdAt: String(j.created_at),
-      })),
+      jobs: (rows ?? []).map((j) => formatBackgroundJobRow(j as Record<string, unknown>)),
       migrationRequired: false,
       correlation_id: req.correlationId,
     });
@@ -2948,6 +3049,35 @@ tenantRouter.post('/jobs', requirePermission('jobs.dispatch'), async (req: AuthR
         : 'outbox.dispatch';
     const payload =
       req.body?.payload && typeof req.body.payload === 'object' ? req.body.payload : {};
+    const targetDeviceId =
+      typeof req.body?.targetDeviceId === 'string' && req.body.targetDeviceId.trim()
+        ? req.body.targetDeviceId.trim().slice(0, 120)
+        : null;
+    const rawTarget = req.body?.executionTarget;
+    let executionTarget: 'any' | 'cloud' | 'local' = targetDeviceId ? 'local' : 'any';
+    if (rawTarget !== undefined) {
+      if (rawTarget !== 'any' && rawTarget !== 'cloud' && rawTarget !== 'local') {
+        sendApiError(
+          res,
+          400,
+          'VALIDATION_ERROR',
+          'executionTarget must be one of any, cloud, or local.',
+          req.correlationId,
+        );
+        return;
+      }
+      executionTarget = rawTarget;
+    }
+    const requiredCapabilities: string[] = Array.isArray(req.body?.requiredCapabilities)
+      ? Array.from(
+          new Set<string>(
+            req.body.requiredCapabilities
+              .map((c: unknown) => String(c ?? '').trim().toLowerCase())
+              .filter(Boolean),
+          ),
+        ).slice(0, 20)
+      : [];
+
     const headerKey = req.headers['idempotency-key'];
     const idempotencyKey =
       typeof req.body?.idempotencyKey === 'string' && req.body.idempotencyKey.trim()
@@ -2981,20 +3111,7 @@ tenantRouter.post('/jobs', requirePermission('jobs.dispatch'), async (req: AuthR
     if (existingJob) {
       res.setHeader('X-Idempotency-Replayed', 'true');
       res.status(200).json({
-        job: {
-          id: String(existingJob.id),
-          organizationId: Number(existingJob.organization_id),
-          jobType: String(existingJob.job_type),
-          idempotencyKey: String(existingJob.idempotency_key),
-          status: String(existingJob.status),
-          attempts: Number(existingJob.attempts),
-          maxAttempts: Number(existingJob.max_attempts),
-          leaseOwner: existingJob.lease_owner ? String(existingJob.lease_owner) : null,
-          lastError: existingJob.last_error ? String(existingJob.last_error) : null,
-          scheduledAt: String(existingJob.scheduled_at),
-          completedAt: existingJob.completed_at ? String(existingJob.completed_at) : null,
-          createdAt: String(existingJob.created_at),
-        },
+        job: formatBackgroundJobRow(existingJob as Record<string, unknown>),
         correlation_id: req.correlationId,
       });
       return;
@@ -3006,6 +3123,9 @@ tenantRouter.post('/jobs', requirePermission('jobs.dispatch'), async (req: AuthR
         organization_id: orgId,
         job_type: jobType,
         idempotency_key: idempotencyKey,
+        execution_target: executionTarget,
+        target_device_id: targetDeviceId,
+        required_capabilities: requiredCapabilities,
         correlation_id: req.correlationId ?? 'req',
         trace_id: req.traceId ?? null,
         traceparent: req.traceparent ?? null,
@@ -3029,7 +3149,8 @@ tenantRouter.post('/jobs', requirePermission('jobs.dispatch'), async (req: AuthR
       throw new Error('Failed to queue background job.');
     }
 
-    if (req.body?.runImmediately !== false) {
+    // Never run local-targeted jobs inline inside the cloud API request
+    if (req.body?.runImmediately !== false && executionTarget !== 'local' && !targetDeviceId) {
       await processBackgroundJobsForOrganization({ organizationId: orgId });
     }
 
@@ -3040,23 +3161,9 @@ tenantRouter.post('/jobs', requirePermission('jobs.dispatch'), async (req: AuthR
       .eq('organization_id', orgId)
       .single();
 
-    const jobRow = latest ?? created;
+    const jobRow = (latest ?? created) as Record<string, unknown>;
     res.status(201).json({
-      job: {
-        id: String(jobRow.id),
-        organizationId: Number(jobRow.organization_id),
-        jobType: String(jobRow.job_type),
-        idempotencyKey: String(jobRow.idempotency_key),
-        status: String(jobRow.status),
-        attempts: Number(jobRow.attempts),
-        maxAttempts: Number(jobRow.max_attempts),
-        leaseOwner: jobRow.lease_owner ? String(jobRow.lease_owner) : null,
-        lastError: jobRow.last_error ? String(jobRow.last_error) : null,
-        traceId: jobRow.trace_id ? String(jobRow.trace_id) : req.traceId ?? null,
-        scheduledAt: String(jobRow.scheduled_at),
-        completedAt: jobRow.completed_at ? String(jobRow.completed_at) : null,
-        createdAt: String(jobRow.created_at),
-      },
+      job: formatBackgroundJobRow(jobRow, req.traceId ?? null),
       correlation_id: req.correlationId,
     });
   } catch (error) {
@@ -3071,8 +3178,26 @@ tenantRouter.get(
   async (req: AuthRequest, res) => {
     try {
       const operational = await collectOperationalMetrics();
+      const modeFilter =
+        typeof req.query.workerMode === 'string' &&
+        (req.query.workerMode === 'cloud' || req.query.workerMode === 'local')
+          ? req.query.workerMode
+          : null;
+      const filteredNodes = modeFilter
+        ? operational.workers.nodes.filter((n) => n.workerMode === modeFilter)
+        : operational.workers.nodes;
+      const workers = modeFilter
+        ? {
+            ...operational.workers,
+            nodes: filteredNodes,
+            totalRegistered: filteredNodes.length,
+            onlineCount: filteredNodes.filter((n) => n.status === 'online' && !n.stale).length,
+            staleCount: filteredNodes.filter((n) => n.stale).length,
+          }
+        : operational.workers;
+
       res.json({
-        workers: operational.workers,
+        workers,
         queueDepth: operational.queueDepth,
         oldestPendingAgeSeconds: operational.oldestPendingAgeSeconds,
         correlation_id: req.correlationId,
@@ -4231,5 +4356,6 @@ tenantRouter.delete('/api-keys/:keyId', requirePermission('orgs.manage'), async 
 });
 
 registerSyncAndDeviceRoutes(tenantRouter);
+registerAiRoutes(tenantRouter);
 
 apiRouter.use('/tenants', tenantRouter);

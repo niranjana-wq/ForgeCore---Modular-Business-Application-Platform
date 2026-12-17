@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Columns3, Layers, Pencil, Plus, SlidersHorizontal, Table2, Trash2, UserCheck, X } from 'lucide-react';
+import { Columns3, Layers, Pencil, Plus, SlidersHorizontal, Sparkles, Table2, Trash2, UserCheck, X } from 'lucide-react';
 import {
   extractCustomFieldsFromConfig,
   mergeVariationCatalog,
@@ -16,10 +16,13 @@ import {
   Surface,
 } from '../packages/forgecore-ui/index.tsx';
 import type {
+  AiReviewItem,
+  AiSourceType,
   OrganizationMember,
   TenantModule,
   TenantRecord,
 } from '../packages/forgecore-api-client/index.ts';
+import { AiCaptureReviewPanel } from '../components/AiCaptureReviewPanel.tsx';
 
 interface RecordsVariationViewProps {
   modules: TenantModule[];
@@ -57,6 +60,18 @@ interface RecordsVariationViewProps {
   ) => Promise<void>;
   onUpdateRecordStatus: (id: number, status: string) => Promise<void>;
   onDeleteRecord: (id: number) => Promise<void>;
+  aiReviews?: AiReviewItem[];
+  aiMigrationRequired?: boolean;
+  onExtractAiCapture?: (payload: {
+    sourceType: AiSourceType;
+    targetModuleKey: string;
+    filename?: string;
+    mimeType?: string;
+    contentBase64?: string;
+    textInput?: string;
+  }) => Promise<boolean>;
+  onApproveAiReview?: (reviewId: number, payload?: { title?: string; status?: string }) => Promise<void>;
+  onRejectAiReview?: (reviewId: number, reviewNote?: string) => Promise<void>;
 }
 
 const PAGE_SIZE = 25;
@@ -108,6 +123,11 @@ export const RecordsVariationView: React.FC<RecordsVariationViewProps> = ({
   onUpdateRecord,
   onUpdateRecordStatus,
   onDeleteRecord,
+  aiReviews = [],
+  aiMigrationRequired = false,
+  onExtractAiCapture,
+  onApproveAiReview,
+  onRejectAiReview,
 }) => {
   const catalog = useMemo(() => mergeVariationCatalog(modules), [modules]);
   const assignableMembers = useMemo(
@@ -124,6 +144,7 @@ export const RecordsVariationView: React.FC<RecordsVariationViewProps> = ({
 
   // Create variation module state
   const [showNewModule, setShowNewModule] = useState(false);
+  const [showAiCapture, setShowAiCapture] = useState(false);
   const [newModName, setNewModName] = useState('');
   const [newModNoun, setNewModNoun] = useState('Ticket');
   const [newModSummary, setNewModSummary] = useState('');
@@ -524,10 +545,33 @@ export const RecordsVariationView: React.FC<RecordsVariationViewProps> = ({
         description="Plug independent domain variations onto ForgeCore using UI-defined modules, custom stages, fields, assignment alerts, and tenant-scoped CRUD."
         action={
           <div className="flex flex-wrap items-center gap-2">
+            {onExtractAiCapture && (
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  setShowCreate(false);
+                  setShowNewModule(false);
+                  setEditingRecord(null);
+                  setShowAiCapture((v) => !v);
+                }}
+              >
+                {showAiCapture ? <X className="h-4 w-4" /> : <Sparkles className="h-4 w-4" />}
+                <span>
+                  {showAiCapture
+                    ? 'Close AI'
+                    : `AI Capture${
+                        aiReviews.filter((r) => r.status === 'pending_review').length > 0
+                          ? ` (${aiReviews.filter((r) => r.status === 'pending_review').length})`
+                          : ''
+                      }`}
+                </span>
+              </Button>
+            )}
             <Button
               variant="secondary"
               onClick={() => {
                 setShowCreate(false);
+                setShowAiCapture(false);
                 setEditingRecord(null);
                 setShowNewModule((v) => !v);
               }}
@@ -539,6 +583,7 @@ export const RecordsVariationView: React.FC<RecordsVariationViewProps> = ({
               variant="primary"
               onClick={() => {
                 setShowNewModule(false);
+                setShowAiCapture(false);
                 setEditingRecord(null);
                 setShowCreate((v) => !v);
               }}
@@ -549,6 +594,18 @@ export const RecordsVariationView: React.FC<RecordsVariationViewProps> = ({
           </div>
         }
       />
+
+      {showAiCapture && onExtractAiCapture && onApproveAiReview && onRejectAiReview && (
+        <AiCaptureReviewPanel
+          catalog={catalog}
+          reviews={aiReviews}
+          migrationRequired={aiMigrationRequired}
+          onClose={() => setShowAiCapture(false)}
+          onExtractCapture={onExtractAiCapture}
+          onApproveReview={onApproveAiReview}
+          onRejectReview={onRejectAiReview}
+        />
+      )}
 
       {showNewModule && (
         <Surface>

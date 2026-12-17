@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { LEADFLOW_PERMISSIONS } from '../../apps/leadflow/src/index.ts';
 import { HRFLOW_PERMISSIONS } from '../../apps/hrflow/src/index.ts';
+import { ARTCRAFT_PERMISSIONS } from '../../apps/artcraft/src/index.ts';
 import { getServiceKeyRoleWarning, getSupabaseAdmin } from '../lib/supabase-admin.ts';
 
 export const CORE_PERMISSIONS = [
@@ -15,12 +16,18 @@ export const CORE_PERMISSIONS = [
   { key: 'notifications.send', scope: 'core', description: 'Dispatch notifications via configured channels' },
   ...LEADFLOW_PERMISSIONS.map((p) => ({ key: p.key, scope: p.scope, description: p.description })),
   ...HRFLOW_PERMISSIONS.map((p) => ({ key: p.key, scope: p.scope, description: p.description })),
+  ...ARTCRAFT_PERMISSIONS.map((p) => ({ key: p.key, scope: p.scope, description: p.description })),
 ];
 
 export const DEFAULT_VARIATION_MODULES = [
   { moduleKey: 'core.records', enabled: true, configJson: { label: 'Core Records' } },
   { moduleKey: 'variation.leadflow', enabled: false, configJson: { label: 'LeadFlow Variation' } },
   { moduleKey: 'variation.hrflow', enabled: false, configJson: { label: 'HRFlow Variation' } },
+  {
+    moduleKey: 'variation.artcraft',
+    enabled: false,
+    configJson: { label: 'ArtCraft Creative Studio' },
+  },
 ];
 
 export async function ensurePermissionCatalog(): Promise<void> {

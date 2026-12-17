@@ -156,6 +156,31 @@ export interface SyncPushResponse {
   correlation_id: string;
 }
 
+export type AiSourceType = 'ocr_image' | 'ocr_document' | 'voice_audio' | 'text_note';
+
+export interface AiReviewItem {
+  id: number;
+  organizationId: number;
+  sourceType: AiSourceType;
+  targetModuleKey: string;
+  sourceFilename: string | null;
+  sourceMimeType: string | null;
+  rawTranscript: string;
+  extractedTitle: string;
+  extractedStatus: string;
+  extractedDataJson: Record<string, unknown>;
+  confidence: number;
+  modelUsed: string;
+  status: 'pending_review' | 'approved' | 'rejected';
+  approvedRecordId: number | null;
+  reviewedByUid: string | null;
+  reviewedAt: string | null;
+  reviewNote: string | null;
+  correlationId: string;
+  createdByUid: string;
+  createdAt: string;
+}
+
 export interface AuditLogEntry {
   id: number;
   organizationId: number;
@@ -235,6 +260,9 @@ export interface BackgroundJobEntry {
   organizationId: number;
   jobType: string;
   idempotencyKey: string;
+  executionTarget?: 'any' | 'cloud' | 'local';
+  targetDeviceId?: string | null;
+  requiredCapabilities?: string[];
   status: string;
   attempts: number;
   maxAttempts: number;
@@ -243,6 +271,22 @@ export interface BackgroundJobEntry {
   scheduledAt: string;
   completedAt: string | null;
   createdAt: string;
+}
+
+export interface WorkerNodeEntry {
+  workerId: string;
+  hostname: string;
+  pid: number;
+  status: string;
+  workerMode: 'cloud' | 'local' | string;
+  deviceId: string | null;
+  capabilities: Record<string, unknown>;
+  stale: boolean;
+  lastHeartbeatAt: string;
+  jobsCompleted: number;
+  jobsFailed: number;
+  outboxCompleted: number;
+  outboxFailed: number;
 }
 
 export interface NotificationPreferenceEntry {
@@ -591,20 +635,47 @@ export class ForgeCoreClient {
     return this.request(`/tenants/outbox/${id}/retry`, { method: 'POST' });
   }
 
-  getJobs(): Promise<{ jobs: BackgroundJobEntry[]; migrationRequired: boolean }> {
-    return this.request('/tenants/jobs');
+  getJobs(opts?: { executionTarget?: 'any' | 'cloud' | 'local'; status?: string }): Promise<{
+    jobs: BackgroundJobEntry[];
+    migrationRequired: boolean;
+  }> {
+    const params = new URLSearchParams();
+    if (opts?.executionTarget) params.set('executionTarget', opts.executionTarget);
+    if (opts?.status) params.set('status', opts.status);
+    const qs = params.toString();
+    return this.request(`/tenants/jobs${qs ? `?${qs}` : ''}`);
   }
 
   enqueueJob(payload: {
     jobType: string;
     idempotencyKey?: string;
     payload?: Record<string, unknown>;
+    executionTarget?: 'any' | 'cloud' | 'local';
+    targetDeviceId?: string;
+    requiredCapabilities?: string[];
     runImmediately?: boolean;
   }): Promise<{ job: BackgroundJobEntry }> {
     return this.request('/tenants/jobs', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  }
+
+  getWorkers(opts?: { workerMode?: 'cloud' | 'local' }): Promise<{
+    workers: {
+      onlineCount: number;
+      staleCount: number;
+      totalRegistered: number;
+      staleThresholdSeconds: number;
+      nodes: WorkerNodeEntry[];
+    };
+    queueDepth: Record<string, number>;
+    oldestPendingAgeSeconds: Record<string, number>;
+  }> {
+    const params = new URLSearchParams();
+    if (opts?.workerMode) params.set('workerMode', opts.workerMode);
+    const qs = params.toString();
+    return this.request(`/tenants/workers${qs ? `?${qs}` : ''}`);
   }
 
   cancelJob(jobId: string) {
@@ -782,7 +853,7 @@ export class ForgeCoreClient {
     });
   }
 
-  getDevices(): Promise<{ devices: PairedDevice[] }> {
+  getDevices(): Promise<{ devices: PairedDevice[]; migrationRequired?: boolean }> {
     return this.request('/tenants/devices');
   }
 
@@ -842,7 +913,7 @@ export class ForgeCoreClient {
     });
   }
 
-  getSyncConflicts(status: 'open' | 'all' = 'open'): Promise<{ conflicts: SyncConflict[] }> {
+  getSyncConflicts(status: 'open' | 'all' = 'open'): Promise<{ conflicts: SyncConflict[]; migrationRequired?: boolean }> {
     return this.request(`/tenants/sync/conflicts?status=${status}`);
   }
 
@@ -858,6 +929,52 @@ export class ForgeCoreClient {
     return this.request(`/tenants/sync/conflicts/${conflictId}/resolve`, {
       method: 'POST',
       body: JSON.stringify(payload),
+    });
+  }
+
+  extractAiCapture(payload: {
+    sourceType: AiSourceType;
+    targetModuleKey: string;
+    filename?: string;
+    mimeType?: string;
+    contentBase64?: string;
+    textInput?: string;
+  }): Promise<{ reviewItem: AiReviewItem }> {
+    return this.request('/tenants/ai/extract', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  getAiReviews(status: 'pending_review' | 'approved' | 'rejected' | 'all' = 'all'): Promise<{
+    reviewItems: AiReviewItem[];
+    migrationRequired?: boolean;
+  }> {
+    return this.request(`/tenants/ai/reviews?status=${status}`);
+  }
+
+  approveAiReview(
+    reviewId: number,
+    payload?: {
+      title?: string;
+      status?: string;
+      dataJson?: Record<string, unknown>;
+      reviewNote?: string;
+    },
+  ): Promise<{ reviewItem: AiReviewItem; record: TenantRecord }> {
+    return this.request(`/tenants/ai/reviews/${reviewId}/approve`, {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    });
+  }
+
+  rejectAiReview(
+    reviewId: number,
+    payload?: { reviewNote?: string },
+  ): Promise<{ reviewItem: AiReviewItem }> {
+    return this.request(`/tenants/ai/reviews/${reviewId}/reject`, {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
     });
   }
 

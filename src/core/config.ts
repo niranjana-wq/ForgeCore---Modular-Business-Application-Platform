@@ -28,6 +28,9 @@ const EnvSchema = z.object({
   SMTP_USER: z.string().default(''),
   SMTP_PASS: z.string().default(''),
   WORKER_ID: z.string().default(''),
+  WORKER_MODE: z.enum(['cloud', 'local']).default('cloud'),
+  WORKER_DEVICE_ID: z.string().default(''),
+  WORKER_CAPABILITIES: z.string().default('outbox,jobs'),
   WORKER_POLL_INTERVAL_MS: z.coerce.number().int().min(100).max(60000).default(5000),
   WORKER_LEASE_SECONDS: z.coerce.number().int().min(5).max(3600).default(30),
   WORKER_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(20).default(5),
@@ -44,6 +47,7 @@ export type ForgeCoreConfig = z.infer<typeof EnvSchema> & {
   isProductionLike: boolean;
   webhookSecret: string;
   inProcessOutboxSweepEnabled: boolean;
+  workerCapabilities: string[];
 };
 
 export function loadRuntimeConfig(
@@ -65,6 +69,9 @@ export function loadRuntimeConfig(
   ).trim();
 
   const workerId = data.WORKER_ID.trim() || `worker-${os.hostname()}-${process.pid}`;
+  const workerCapabilities = data.WORKER_CAPABILITIES.split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
   const inProcessOutboxSweepEnabled = !['false', '0', 'no'].includes(
     data.ENABLE_IN_PROCESS_OUTBOX_SWEEP.trim().toLowerCase(),
   );
@@ -72,10 +79,12 @@ export function loadRuntimeConfig(
   return {
     ...data,
     WORKER_ID: workerId,
+    WORKER_DEVICE_ID: data.WORKER_DEVICE_ID.trim(),
     corsOrigins,
     isProductionLike,
     webhookSecret,
     inProcessOutboxSweepEnabled,
+    workerCapabilities: workerCapabilities.length > 0 ? workerCapabilities : ['outbox', 'jobs'],
   };
 }
 

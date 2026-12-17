@@ -138,6 +138,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 <option value="core">Core Foundation (Neutral)</option>
                 <option value="leadflow">LeadFlow Variation (Leads)</option>
                 <option value="hrflow">HRFlow Variation (HR & Leave)</option>
+                <option value="artcraft">ArtCraft Studio (Creative)</option>
               </Select>
             </div>
             <div className="sm:col-span-3">

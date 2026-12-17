@@ -32,6 +32,7 @@ interface SyncDevicesViewProps {
   queuedMutations: QueuedOfflineMutation[];
   conflicts: SyncConflict[];
   devices: PairedDevice[];
+  migrationRequired?: boolean;
   onSyncNow: () => Promise<void>;
   onDiscardQueuedMutation: (clientMutationId: string) => Promise<void>;
   onResolveConflict: (
@@ -59,6 +60,7 @@ export const SyncDevicesView: React.FC<SyncDevicesViewProps> = ({
   queuedMutations,
   conflicts,
   devices,
+  migrationRequired = false,
   onSyncNow,
   onDiscardQueuedMutation,
   onResolveConflict,
@@ -141,6 +143,16 @@ export const SyncDevicesView: React.FC<SyncDevicesViewProps> = ({
           </Button>
         }
       />
+
+      {migrationRequired && (
+        <div className="rounded-lg border border-dashed border-[var(--fc-border)] px-4 py-3 text-xs text-[var(--fc-muted)]">
+          Run{' '}
+          <span className="font-mono text-[var(--fc-text)]">
+            supabase/migrations/013_m2_devices_sync_and_conflicts.sql
+          </span>{' '}
+          in your Supabase SQL Editor to enable multi-device pairing and conflict resolution history.
+        </div>
+      )}
 
       <MetricStrip
         items={[

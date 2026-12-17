@@ -311,3 +311,92 @@ test('M2: Multi-device pairing lifecycle, revoked device sync blocking, delta pu
     await close();
   }
 });
+
+test('M2/M3: Missing migration tables (PGRST205 schema cache) degrade gracefully without 500s', async () => {
+  const db = new InMemorySupabase();
+  const user = db.seedUserAndSignIn('migrate-check@forge.dev', 'Password1234!', 'Check User');
+  const rawClient = db.asSupabaseClient();
+  const wrappedClient = new Proxy(rawClient, {
+    get(target, prop, receiver) {
+      if (prop === 'from') {
+        return (table: string) => {
+          if (table === 'paired_devices' || table === 'sync_conflicts' || table === 'ai_review_items') {
+            const schemaErr = {
+              code: 'PGRST205',
+              message: `Could not find the table 'public.${table}' in the schema cache`,
+            };
+            const errResult = Promise.resolve({ data: null, error: schemaErr, count: null });
+            const builder = {
+              select: () => builder,
+              insert: () => builder,
+              update: () => builder,
+              delete: () => builder,
+              eq: () => builder,
+              order: () => builder,
+              limit: () => builder,
+              maybeSingle: () => errResult,
+              single: () => errResult,
+              then: (onFulfilled: (v: unknown) => unknown, onRejected?: (e: unknown) => unknown) =>
+                errResult.then(onFulfilled, onRejected),
+            };
+            return builder;
+          }
+          return target.from(table);
+        };
+      }
+      const val = Reflect.get(target, prop, receiver);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  });
+
+  setSupabaseAdminForTest(wrappedClient);
+  const app = createApiApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const meRes = await fetch(`${baseUrl}/api/v1/me`, {
+      headers: { Authorization: `Bearer ${user.token}` },
+    });
+    assert.equal(meRes.status, 200);
+    const meBody = (await meRes.json()) as { memberships: { organizationId: number }[] };
+    const orgId = meBody.memberships[0].organizationId;
+    const hdrs = {
+      Authorization: `Bearer ${user.token}`,
+      'X-Organization-Id': String(orgId),
+      'Content-Type': 'application/json',
+    };
+
+    const devRes = await fetch(`${baseUrl}/api/v1/tenants/devices`, { headers: hdrs });
+    assert.equal(devRes.status, 200);
+    const devBody = (await devRes.json()) as { devices: unknown[]; migrationRequired?: boolean };
+    assert.deepEqual(devBody.devices, []);
+    assert.equal(devBody.migrationRequired, true);
+
+    const confRes = await fetch(`${baseUrl}/api/v1/tenants/sync/conflicts`, { headers: hdrs });
+    assert.equal(confRes.status, 200);
+    const confBody = (await confRes.json()) as { conflicts: unknown[]; migrationRequired?: boolean };
+    assert.deepEqual(confBody.conflicts, []);
+    assert.equal(confBody.migrationRequired, true);
+
+    const aiRes = await fetch(`${baseUrl}/api/v1/tenants/ai/reviews`, { headers: hdrs });
+    assert.equal(aiRes.status, 200);
+    const aiBody = (await aiRes.json()) as { reviewItems: unknown[]; migrationRequired?: boolean };
+    assert.deepEqual(aiBody.reviewItems, []);
+    assert.equal(aiBody.migrationRequired, true);
+
+    const pairWriteRes = await fetch(`${baseUrl}/api/v1/tenants/devices/pair-code`, {
+      method: 'POST',
+      headers: hdrs,
+      body: JSON.stringify({ platform: 'mobile', deviceName: 'Field Tablet' }),
+    });
+    assert.equal(pairWriteRes.status, 503);
+    const pairErr = (await pairWriteRes.json()) as { error: { code: string } };
+    assert.equal(pairErr.error.code, 'MIGRATION_REQUIRED');
+  } finally {
+    setSupabaseAdminForTest(null);
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

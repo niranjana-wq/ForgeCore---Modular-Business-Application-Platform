@@ -25,12 +25,16 @@ import type {
   NotificationEntry,
   NotificationPreferenceEntry,
   OutboxEventEntry,
+  PairedDevice,
+  WorkerNodeEntry,
 } from '../packages/forgecore-api-client/index.ts';
 
 interface OutboxIntegrationsViewProps {
   events: OutboxEventEntry[];
   jobs: BackgroundJobEntry[];
   jobsMigrationRequired: boolean;
+  workers?: WorkerNodeEntry[];
+  pairedDevices?: PairedDevice[];
   notifications: NotificationEntry[];
   emailProvider?: EmailProviderInfo | null;
   notificationPreferences: NotificationPreferenceEntry[];
@@ -38,7 +42,13 @@ interface OutboxIntegrationsViewProps {
   integrations: IntegrationEntry[];
   onDispatchOutbox: (simulateFailure: boolean) => Promise<void>;
   onRetryEvent: (id: number) => Promise<void>;
-  onEnqueueJob: (payload: { jobType: string; runImmediately?: boolean }) => Promise<void>;
+  onEnqueueJob: (payload: {
+    jobType: string;
+    executionTarget?: 'any' | 'cloud' | 'local';
+    targetDeviceId?: string;
+    requiredCapabilities?: string[];
+    runImmediately?: boolean;
+  }) => Promise<void>;
   onCancelJob: (jobId: string) => Promise<void>;
   onRetryJob: (jobId: string) => Promise<void>;
   onSendNotification: (payload: {
@@ -68,6 +78,8 @@ export const OutboxIntegrationsView: React.FC<OutboxIntegrationsViewProps> = ({
   events,
   jobs,
   jobsMigrationRequired,
+  workers = [],
+  pairedDevices = [],
   notifications,
   emailProvider,
   notificationPreferences,
@@ -103,6 +115,8 @@ export const OutboxIntegrationsView: React.FC<OutboxIntegrationsViewProps> = ({
   const [prefUnsubscribed, setPrefUnsubscribed] = useState(true);
 
   const [jobType, setJobType] = useState('outbox.dispatch');
+  const [executionTarget, setExecutionTarget] = useState<'any' | 'cloud' | 'local'>('any');
+  const [targetDeviceId, setTargetDeviceId] = useState('');
   const [queueingJob, setQueueingJob] = useState(false);
 
   const [adapterKey, setAdapterKey] = useState('crm.sync');
@@ -274,7 +288,7 @@ export const OutboxIntegrationsView: React.FC<OutboxIntegrationsViewProps> = ({
           </div>
 
           {!jobsMigrationRequired && (
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Select
                 aria-label="Job type"
                 value={jobType}
@@ -284,6 +298,33 @@ export const OutboxIntegrationsView: React.FC<OutboxIntegrationsViewProps> = ({
                 <option value="audit.digest">audit.digest</option>
                 <option value="quota.reconcile">quota.reconcile</option>
               </Select>
+              <Select
+                aria-label="Execution target"
+                value={executionTarget}
+                onChange={(e) =>
+                  setExecutionTarget(e.target.value as 'any' | 'cloud' | 'local')
+                }
+              >
+                <option value="any">Any Worker</option>
+                <option value="cloud">Cloud Worker</option>
+                <option value="local">Local Device Worker</option>
+              </Select>
+              {executionTarget === 'local' && (
+                <Select
+                  aria-label="Target device"
+                  value={targetDeviceId}
+                  onChange={(e) => setTargetDeviceId(e.target.value)}
+                >
+                  <option value="">Any local worker</option>
+                  {pairedDevices
+                    .filter((d) => d.status === 'paired')
+                    .map((d) => (
+                      <option key={d.id} value={d.deviceId}>
+                        {d.deviceName} ({d.deviceId.slice(0, 10)})
+                      </option>
+                    ))}
+                </Select>
+              )}
               <Button
                 size="sm"
                 variant="secondary"
@@ -291,18 +332,54 @@ export const OutboxIntegrationsView: React.FC<OutboxIntegrationsViewProps> = ({
                 onClick={async () => {
                   setQueueingJob(true);
                   try {
-                    await onEnqueueJob({ jobType, runImmediately: true });
+                    await onEnqueueJob({
+                      jobType,
+                      executionTarget,
+                      ...(executionTarget === 'local' && targetDeviceId
+                        ? { targetDeviceId }
+                        : {}),
+                      runImmediately: executionTarget !== 'local',
+                    });
                   } finally {
                     setQueueingJob(false);
                   }
                 }}
               >
                 <Play className="h-3.5 w-3.5" />
-                {queueingJob ? 'Running...' : 'Run Job'}
+                {queueingJob
+                  ? 'Queueing...'
+                  : executionTarget === 'local'
+                    ? 'Queue Local Job'
+                    : 'Run Job'}
               </Button>
             </div>
           )}
         </div>
+
+        {workers.length > 0 && (
+          <div className="flex flex-wrap gap-2 rounded-lg border border-[var(--fc-border)] bg-[var(--fc-surface-subtle)] p-2.5 text-xs">
+            <span className="font-medium text-[var(--fc-text)]">Connected Workers:</span>
+            {workers.slice(0, 6).map((w) => (
+              <span
+                key={w.workerId}
+                className="inline-flex items-center gap-1.5 rounded border border-[var(--fc-border)] bg-[var(--fc-surface)] px-2 py-0.5 font-mono text-[11px]"
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    w.status === 'online' && !w.stale
+                      ? 'bg-[var(--fc-success)]'
+                      : 'bg-[var(--fc-warning)]'
+                  }`}
+                />
+                <span>{w.workerId}</span>
+                <span className="text-[var(--fc-muted)]">
+                  [{w.workerMode}
+                  {w.deviceId ? `:${w.deviceId.slice(0, 8)}` : ''}]
+                </span>
+              </span>
+            ))}
+          </div>
+        )}
 
         {jobsMigrationRequired ? (
           <div className="rounded-lg border border-[var(--fc-border)] bg-[var(--fc-surface-subtle)] p-3 text-xs text-[var(--fc-muted)]">
@@ -316,6 +393,7 @@ export const OutboxIntegrationsView: React.FC<OutboxIntegrationsViewProps> = ({
               <thead className="border-b border-[var(--fc-border)] bg-[var(--fc-surface-subtle)] font-medium text-[var(--fc-muted)]">
                 <tr>
                   <th className="px-4 py-2">Job Type</th>
+                  <th className="px-4 py-2">Target Routing</th>
                   <th className="px-4 py-2">Lease / Attempts</th>
                   <th className="px-4 py-2">Status</th>
                   <th className="px-4 py-2 text-right">Actions</th>
@@ -330,6 +408,12 @@ export const OutboxIntegrationsView: React.FC<OutboxIntegrationsViewProps> = ({
                       </div>
                       {job.lastError && (
                         <div className="text-[var(--fc-error)]">{job.lastError}</div>
+                      )}
+                    </td>
+                    <td className="px-4 py-2.5 font-mono text-[var(--fc-muted)]">
+                      <div>{job.executionTarget ?? 'any'}</div>
+                      {job.targetDeviceId && (
+                        <div className="text-[11px]">{job.targetDeviceId.slice(0, 14)}</div>
                       )}
                     </td>
                     <td className="px-4 py-2.5 font-mono text-[var(--fc-muted)]">

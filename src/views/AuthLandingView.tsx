@@ -59,6 +59,20 @@ const PREVIEW_PROFILES = [
       { key: 'HR-210', label: 'Q4 shift roster publication', state: 'Approved' },
     ],
   },
+  {
+    id: 'artcraft',
+    tab: 'ArtCraft Studio',
+    title: 'Creative Briefs & Client Proofing',
+    description:
+      'Power studio commissions, asset dimensions, palette notes, and client proofing stages inside an isolated creative workspace.',
+    packages: ['forgecore-platform >= 1.0', '@forgecore/ui', '@forgecore/api-client'],
+    permissions: ['artcraft.read', 'artcraft.create', 'artcraft.review', 'artcraft.publish'],
+    sampleRows: [
+      { key: 'AC-102', label: 'Solstice Coffee packaging suite', state: 'Client review' },
+      { key: 'AC-103', label: 'Horizon Atelier brand identity', state: 'In production' },
+      { key: 'AC-104', label: 'Autumn exhibition poster set', state: 'Approved' },
+    ],
+  },
 ];
 
 export const AuthLandingView: React.FC<AuthLandingViewProps> = ({

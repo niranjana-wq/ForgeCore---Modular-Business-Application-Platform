@@ -3,6 +3,7 @@ import type { Router } from 'express';
 import { getSupabaseAdmin } from '../lib/supabase-admin.ts';
 import { sendApiError, type AuthRequest } from '../middleware/auth.ts';
 import { requirePermission } from './tenancy.ts';
+import { isMissingMigrationTableError } from './db-errors.ts';
 import { recordAuditEvent } from './audit.ts';
 import { hashCredentialOrToken } from './security.ts';
 import { resolveTenantQuotas } from '../apps/variations/registry.ts';
@@ -106,10 +107,17 @@ export function registerSyncAndDeviceRoutes(tenantRouter: Router): void {
       }
 
       const { data: rows, error } = await query;
-      if (error) throw new Error(error.message || 'Failed to query paired devices.');
+      if (error) {
+        if (isMissingMigrationTableError(error)) {
+          res.json({ devices: [], migrationRequired: true, correlation_id: req.correlationId });
+          return;
+        }
+        throw new Error(error.message || 'Failed to query paired devices.');
+      }
 
       res.json({
         devices: (rows ?? []).map((r) => formatDeviceRow(r as Record<string, unknown>)),
+        migrationRequired: false,
         correlation_id: req.correlationId,
       });
     } catch (error) {
@@ -166,7 +174,19 @@ export function registerSyncAndDeviceRoutes(tenantRouter: Router): void {
         .select()
         .single();
 
-      if (error || !created) throw new Error(error?.message || 'Failed to create pairing code.');
+      if (error || !created) {
+        if (isMissingMigrationTableError(error)) {
+          sendApiError(
+            res,
+            503,
+            'MIGRATION_REQUIRED',
+            'Run supabase/migrations/013_m2_devices_sync_and_conflicts.sql in Supabase SQL Editor to enable multi-device pairing.',
+            req.correlationId,
+          );
+          return;
+        }
+        throw new Error(error?.message || 'Failed to create pairing code.');
+      }
 
       await recordAuditEvent({
         organizationId: orgId,
@@ -233,7 +253,7 @@ export function registerSyncAndDeviceRoutes(tenantRouter: Router): void {
       }
 
       const codeHash = hashCredentialOrToken(normalizedCode);
-      const { data: pendingRow } = await supabase
+      const { data: pendingRow, error: pendingErr } = await supabase
         .from('paired_devices')
         .select('*')
         .eq('organization_id', orgId)
@@ -241,6 +261,17 @@ export function registerSyncAndDeviceRoutes(tenantRouter: Router): void {
         .eq('pairing_code_hash', codeHash)
         .eq('status', 'pending')
         .maybeSingle();
+
+      if (pendingErr && isMissingMigrationTableError(pendingErr)) {
+        sendApiError(
+          res,
+          503,
+          'MIGRATION_REQUIRED',
+          'Run supabase/migrations/013_m2_devices_sync_and_conflicts.sql in Supabase SQL Editor to enable multi-device pairing.',
+          req.correlationId,
+        );
+        return;
+      }
 
       if (!pendingRow) {
         sendApiError(res, 404, 'PAIRING_CODE_INVALID', 'Pairing code is invalid or already used.', req.correlationId);
@@ -339,12 +370,23 @@ export function registerSyncAndDeviceRoutes(tenantRouter: Router): void {
           return;
         }
 
-        const { data: existing } = await supabase
+        const { data: existing, error: lookupErr } = await supabase
           .from('paired_devices')
           .select('*')
           .eq('organization_id', orgId)
           .eq('device_id', deviceId)
           .maybeSingle();
+
+        if (lookupErr && isMissingMigrationTableError(lookupErr)) {
+          sendApiError(
+            res,
+            503,
+            'MIGRATION_REQUIRED',
+            'Run supabase/migrations/013_m2_devices_sync_and_conflicts.sql in Supabase SQL Editor to enable device heartbeats.',
+            req.correlationId,
+          );
+          return;
+        }
 
         if (!existing) {
           sendApiError(res, 404, 'NOT_FOUND', 'Device is not registered in this organization.', req.correlationId);
@@ -398,12 +440,23 @@ export function registerSyncAndDeviceRoutes(tenantRouter: Router): void {
       const orgId = req.tenant!.organizationId;
       const deviceId = String(req.params.deviceId ?? '').trim();
 
-      const { data: existing } = await supabase
+      const { data: existing, error: lookupErr } = await supabase
         .from('paired_devices')
         .select('*')
         .eq('organization_id', orgId)
         .eq('device_id', deviceId)
         .maybeSingle();
+
+      if (lookupErr && isMissingMigrationTableError(lookupErr)) {
+        sendApiError(
+          res,
+          503,
+          'MIGRATION_REQUIRED',
+          'Run supabase/migrations/013_m2_devices_sync_and_conflicts.sql in Supabase SQL Editor to manage paired devices.',
+          req.correlationId,
+        );
+        return;
+      }
 
       if (!existing) {
         sendApiError(res, 404, 'NOT_FOUND', 'Paired device not found.', req.correlationId);
@@ -1025,7 +1078,13 @@ export function registerSyncAndDeviceRoutes(tenantRouter: Router): void {
       }
 
       const { data: rows, error } = await query;
-      if (error) throw new Error(error.message || 'Failed to fetch sync conflicts.');
+      if (error) {
+        if (isMissingMigrationTableError(error)) {
+          res.json({ conflicts: [], migrationRequired: true, correlation_id: req.correlationId });
+          return;
+        }
+        throw new Error(error.message || 'Failed to fetch sync conflicts.');
+      }
 
       const hasEmployeesRead = req.tenant!.permissions.includes('employees.read');
       const hasLeadsRead = req.tenant!.permissions.includes('leads.read');
@@ -1039,6 +1098,7 @@ export function registerSyncAndDeviceRoutes(tenantRouter: Router): void {
 
       res.json({
         conflicts: filtered.map((r) => formatConflictRow(r as Record<string, unknown>)),
+        migrationRequired: false,
         correlation_id: req.correlationId,
       });
     } catch (error) {
@@ -1072,12 +1132,23 @@ export function registerSyncAndDeviceRoutes(tenantRouter: Router): void {
           return;
         }
 
-        const { data: conflictRow } = await supabase
+        const { data: conflictRow, error: lookupErr } = await supabase
           .from('sync_conflicts')
           .select('*')
           .eq('id', conflictId)
           .eq('organization_id', orgId)
           .maybeSingle();
+
+        if (lookupErr && isMissingMigrationTableError(lookupErr)) {
+          sendApiError(
+            res,
+            503,
+            'MIGRATION_REQUIRED',
+            'Run supabase/migrations/013_m2_devices_sync_and_conflicts.sql in Supabase SQL Editor to resolve sync conflicts.',
+            req.correlationId,
+          );
+          return;
+        }
 
         if (!conflictRow) {
           sendApiError(res, 404, 'NOT_FOUND', 'Sync conflict not found in active organization.', req.correlationId);

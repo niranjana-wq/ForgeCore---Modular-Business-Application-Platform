@@ -143,6 +143,55 @@ export const VARIATION_CATALOG: VariationDescriptor[] = [
       },
     ],
   },
+  {
+    moduleKey: 'variation.artcraft',
+    appName: 'ArtCraft Creative Studio',
+    domainSummary:
+      'Independent creative studio briefs, asset specs, and client proofing workflow built on ForgeCore.',
+    recordNoun: 'Studio Project',
+    statuses: ['concept', 'sketch', 'in_production', 'client_review', 'approved', 'archived'],
+    supportsPipelineBoard: true,
+    boardLabel: 'Creative Studio Board',
+    recommendedPermissions: ['artcraft.read', 'artcraft.create', 'artcraft.review', 'artcraft.publish'],
+    sampleTitlePlaceholder: 'Key visual & packaging suite — Solstice Coffee',
+    fields: [
+      {
+        key: 'medium',
+        label: 'Creative Medium',
+        type: 'select',
+        options: [
+          'Brand Identity',
+          'Digital Illustration',
+          '3D & Motion',
+          'Print Packaging',
+          'Editorial Layout',
+        ],
+      },
+      {
+        key: 'dimensions',
+        label: 'Asset Dimensions / Spec',
+        type: 'text',
+        placeholder: '1920x1080px / CMYK 300dpi',
+      },
+      {
+        key: 'clientEmail',
+        label: 'Client Proofing Contact',
+        type: 'text',
+        placeholder: 'creative-director@client.com',
+      },
+      {
+        key: 'paletteNotes',
+        label: 'Palette & Art Direction Notes',
+        type: 'text',
+        placeholder: 'Terracotta #C2410C, Bone #FAFAF9, Charcoal #18181B',
+      },
+      {
+        key: 'targetDelivery',
+        label: 'Target Delivery Date',
+        type: 'date',
+      },
+    ],
+  },
 ];
 
 export function extractCustomFieldsFromConfig(

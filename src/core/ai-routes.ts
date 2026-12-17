@@ -3,6 +3,7 @@ import type { Router } from 'express';
 import { getSupabaseAdmin } from '../lib/supabase-admin.ts';
 import { sendApiError, type AuthRequest } from '../middleware/auth.ts';
 import { requirePermission } from './tenancy.ts';
+import { isMissingMigrationTableError } from './db-errors.ts';
 import { recordAuditEvent } from './audit.ts';
 import {
   extractCustomFieldsFromConfig,
@@ -175,6 +176,16 @@ export function registerAiRoutes(tenantRouter: Router): void {
         .single();
 
       if (error || !inserted) {
+        if (isMissingMigrationTableError(error)) {
+          sendApiError(
+            res,
+            503,
+            'MIGRATION_REQUIRED',
+            'Run supabase/migrations/014_m3_ai_extraction_and_review.sql in Supabase SQL Editor to enable AI capture & review.',
+            req.correlationId,
+          );
+          return;
+        }
         throw new Error(error?.message || 'Failed to store AI review item.');
       }
 
@@ -232,7 +243,13 @@ export function registerAiRoutes(tenantRouter: Router): void {
       }
 
       const { data: rows, error } = await query;
-      if (error) throw new Error(error.message || 'Failed to load AI review queue.');
+      if (error) {
+        if (isMissingMigrationTableError(error)) {
+          res.json({ reviewItems: [], migrationRequired: true, correlation_id: req.correlationId });
+          return;
+        }
+        throw new Error(error.message || 'Failed to load AI review queue.');
+      }
 
       const hasEmployeesRead = req.tenant!.permissions.includes('employees.read');
       const hasLeadsRead = req.tenant!.permissions.includes('leads.read');
@@ -245,6 +262,7 @@ export function registerAiRoutes(tenantRouter: Router): void {
 
       res.json({
         reviewItems: filtered.map((r) => formatAiReviewItem(r as Record<string, unknown>)),
+        migrationRequired: false,
         correlation_id: req.correlationId,
       });
     } catch (error) {
@@ -266,12 +284,23 @@ export function registerAiRoutes(tenantRouter: Router): void {
           return;
         }
 
-        const { data: reviewRow } = await supabase
+        const { data: reviewRow, error: lookupErr } = await supabase
           .from('ai_review_items')
           .select('*')
           .eq('id', reviewId)
           .eq('organization_id', orgId)
           .maybeSingle();
+
+        if (lookupErr && isMissingMigrationTableError(lookupErr)) {
+          sendApiError(
+            res,
+            503,
+            'MIGRATION_REQUIRED',
+            'Run supabase/migrations/014_m3_ai_extraction_and_review.sql in Supabase SQL Editor to manage AI reviews.',
+            req.correlationId,
+          );
+          return;
+        }
 
         if (!reviewRow) {
           sendApiError(res, 404, 'NOT_FOUND', 'AI review item not found.', req.correlationId);
@@ -429,12 +458,23 @@ export function registerAiRoutes(tenantRouter: Router): void {
           return;
         }
 
-        const { data: reviewRow } = await supabase
+        const { data: reviewRow, error: lookupErr } = await supabase
           .from('ai_review_items')
           .select('*')
           .eq('id', reviewId)
           .eq('organization_id', orgId)
           .maybeSingle();
+
+        if (lookupErr && isMissingMigrationTableError(lookupErr)) {
+          sendApiError(
+            res,
+            503,
+            'MIGRATION_REQUIRED',
+            'Run supabase/migrations/014_m3_ai_extraction_and_review.sql in Supabase SQL Editor to manage AI reviews.',
+            req.correlationId,
+          );
+          return;
+        }
 
         if (!reviewRow) {
           sendApiError(res, 404, 'NOT_FOUND', 'AI review item not found.', req.correlationId);

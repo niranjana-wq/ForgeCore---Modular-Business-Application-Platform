@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom/vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import {
   Button,
@@ -14,6 +14,7 @@ import { OrganizationsView } from '../../src/views/OrganizationsView.tsx';
 import { RecordsVariationView } from '../../src/views/RecordsVariationView.tsx';
 import { OfflineIndicator, PWAInstallButton } from '../../src/components/PWAStatusControls.tsx';
 import { SyncDevicesView } from '../../src/views/SyncDevicesView.tsx';
+import { AiCaptureReviewPanel } from '../../src/components/AiCaptureReviewPanel.tsx';
 import { formatLocalizedDate, formatLocalizedNumber, t } from '../../src/lib/i18n.ts';
 
 describe('ForgeCore UI Components & Localization', () => {
@@ -306,6 +307,129 @@ describe('ForgeCore UI Components & Localization', () => {
     await waitFor(() =>
       expect(onResolve).toHaveBeenCalledWith(77, { resolution: 'merge', mergedTitle: 'Local Title' }),
     );
+  });
+
+  it('renders AiCaptureReviewPanel and supports capture extraction plus review approve/reject', async () => {
+    const onExtract = vi.fn().mockResolvedValue(true);
+    const onApprove = vi.fn().mockResolvedValue(undefined);
+    const onReject = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <AiCaptureReviewPanel
+        catalog={[
+          {
+            moduleKey: 'variation.leadflow',
+            appName: 'LeadFlow',
+            recordNoun: 'Lead',
+            domainSummary: 'Sales pipeline',
+            statuses: ['new', 'qualified', 'estimate_sent', 'won', 'lost'],
+            supportsPipelineBoard: true,
+            sampleTitlePlaceholder: 'Lead title',
+            fields: [],
+          },
+        ]}
+        reviews={[
+          {
+            id: 91,
+            organizationId: 1,
+            sourceType: 'ocr_image',
+            targetModuleKey: 'variation.leadflow',
+            sourceFilename: 'work-order.png',
+            sourceMimeType: 'image/png',
+            rawTranscript: 'Northside Roof Repair estimate requested by Priya.',
+            extractedTitle: 'Northside Roof Lead',
+            extractedStatus: 'new',
+            extractedDataJson: { company: 'Northside' },
+            confidence: 0.94,
+            modelUsed: 'gemini-4-hydrogen',
+            status: 'pending_review',
+            approvedRecordId: null,
+            reviewedByUid: null,
+            reviewedAt: null,
+            reviewNote: null,
+            correlationId: 'corr-ai-91',
+            createdByUid: 'u1',
+            createdAt: '2026-12-17T00:00:00Z',
+          },
+        ]}
+        onClose={() => undefined}
+        onExtractCapture={onExtract}
+        onApproveReview={onApprove}
+        onRejectReview={onReject}
+      />,
+    );
+
+    expect(screen.getByText(/Multimodal AI Capture/i)).toBeInTheDocument();
+    expect(screen.getByText(/Northside Roof Repair estimate requested/i)).toBeInTheDocument();
+    expect(screen.getByDisplayValue('Northside Roof Lead')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Approve & Create Record/i }));
+    await waitFor(() =>
+      expect(onApprove).toHaveBeenCalledWith(91, { title: 'Northside Roof Lead', status: 'new' }),
+    );
+
+    fireEvent.change(screen.getByLabelText(/Capture Input Type/i), {
+      target: { value: 'text_note' },
+    });
+    fireEvent.change(screen.getByLabelText(/Unstructured Field Note/i), {
+      target: { value: 'Call Acme HVAC tomorrow at 9am.' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Extract to Review Queue/i }));
+    await waitFor(() =>
+      expect(onExtract).toHaveBeenCalledWith({
+        sourceType: 'text_note',
+        targetModuleKey: 'variation.leadflow',
+        textInput: 'Call Acme HVAC tomorrow at 9am.',
+      }),
+    );
+  });
+
+  it('renders ArtCraft Creative Studio board stages in RecordsVariationView', () => {
+    render(
+      <RecordsVariationView
+        modules={[
+          {
+            id: 2,
+            organizationId: 1,
+            moduleKey: 'variation.artcraft',
+            enabled: true,
+            configJson: { label: 'ArtCraft Creative Studio' },
+            updatedAt: '2026-12-17T00:00:00Z',
+          },
+        ]}
+        records={[
+          {
+            id: 501,
+            organizationId: 1,
+            moduleKey: 'variation.artcraft',
+            title: 'Solstice Coffee Packaging Suite',
+            status: 'client_review',
+            dataJson: { medium: 'Print Packaging', dimensions: '1800x2400px 300dpi' },
+            createdByUid: 'u1',
+            createdAt: '2026-12-17T00:00:00Z',
+            updatedAt: '2026-12-17T00:00:00Z',
+          },
+        ]}
+        members={[]}
+        currentUserEmail="owner@studio.dev"
+        onToggleModule={async () => undefined}
+        onCreateModule={async () => undefined}
+        onDeleteModule={async () => undefined}
+        onSaveModuleSchema={async () => undefined}
+        onCreateRecord={async () => undefined}
+        onUpdateRecord={async () => undefined}
+        onUpdateRecordStatus={async () => undefined}
+        onDeleteRecord={async () => undefined}
+      />,
+    );
+
+    const artcraftHeading = screen.getByRole('heading', { name: 'ArtCraft Creative Studio' });
+    const artcraftCard = artcraftHeading.closest('.rounded-xl') as HTMLElement;
+    fireEvent.click(within(artcraftCard).getByRole('button', { name: 'Open Board' }));
+    expect(
+      screen.getByText('concept → sketch → in_production → client_review → approved → archived'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('Solstice Coffee Packaging Suite')).toBeInTheDocument();
   });
 });
 

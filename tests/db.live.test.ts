@@ -385,14 +385,14 @@ test('Live PostgreSQL: migrations up/down, RLS cross-tenant isolation, and audit
     assert.equal(rl2.rows[0].res.allowed, true);
     assert.equal(rl3.rows[0].res.allowed, false);
 
-    // Verify M2 migration 013: paired_devices & sync_conflicts locked down + tx_update_tenant_record optimistic concurrency
-    for (const m2Tbl of ['paired_devices', 'sync_conflicts']) {
+    // Verify M2 migration 013 + M3 migration 014: paired_devices, sync_conflicts & ai_review_items locked down + tx_update_tenant_record optimistic concurrency
+    for (const m23Tbl of ['paired_devices', 'sync_conflicts', 'ai_review_items']) {
       await client.query('begin');
       await client.query('set local role authenticated');
       await assert.rejects(
-        () => client.query(`select * from public.${m2Tbl} limit 1`),
+        () => client.query(`select * from public.${m23Tbl} limit 1`),
         /permission denied/i,
-        `authenticated user must not read ${m2Tbl}`,
+        `authenticated user must not read ${m23Tbl}`,
       );
       await client.query('rollback');
     }
@@ -427,6 +427,51 @@ test('Live PostgreSQL: migrations up/down, RLS cross-tenant isolation, and audit
         ),
       /VERSION_CONFLICT:2/,
     );
+
+    // Verify M4 migration 015: local/cloud worker routing & capability matching
+    await client.query(
+      `insert into public.background_jobs
+         (organization_id, job_type, idempotency_key, correlation_id, status, execution_target, target_device_id, required_capabilities)
+       values
+         ($1, 'audit.digest', 'live-local-job-1', 'corr-m4-1', 'queued', 'local', 'dev-live-mac', '["local_fs"]'::jsonb),
+         ($1, 'audit.digest', 'live-cloud-job-1', 'corr-m4-2', 'queued', 'cloud', null, '[]'::jsonb)`,
+      [orgA],
+    );
+    const cloudClaim = await client.query<{ idempotency_key: string }>(
+      `select idempotency_key from public.tx_claim_background_jobs('live-cloud-w', 10, 30, $1, 'cloud', null, '["jobs"]'::jsonb)`,
+      [orgA],
+    );
+    assert.deepEqual(
+      cloudClaim.rows.map((r) => r.idempotency_key),
+      ['live-cloud-job-1'],
+      'Cloud worker must claim only cloud/any jobs and never local jobs',
+    );
+    const localClaim = await client.query<{ idempotency_key: string }>(
+      `select idempotency_key from public.tx_claim_background_jobs('live-local-w', 10, 30, $1, 'local', 'dev-live-mac', '["jobs","local_fs"]'::jsonb)`,
+      [orgA],
+    );
+    assert.deepEqual(
+      localClaim.rows.map((r) => r.idempotency_key),
+      ['live-local-job-1'],
+      'Matching local device worker with required capability must claim its local job',
+    );
+
+    // Verify M5 migration 016: ArtCraft Creative Studio profile & starter defaults
+    const artRes = await client.query<{ payload: { organization: { id: number; app_profile: string } } }>(
+      `select public.tx_create_organization_with_defaults(
+         'Live ArtCraft Studio', 'live-artcraft-studio', 'artcraft', '{}'::jsonb,
+         $1, 'art-owner@live.test', 'art-uid-1', 'corr-m5-1', 'live-m5-evt-1',
+         '[{"key":"artcraft.read","scope":"artcraft","description":"read"},{"key":"records.read","scope":"core","description":"read"}]'::jsonb
+       ) as payload`,
+      [ownerId],
+    );
+    assert.equal(artRes.rows[0].payload.organization.app_profile, 'artcraft');
+    const artOrgId = Number(artRes.rows[0].payload.organization.id);
+    const artModRes = await client.query<{ enabled: boolean }>(
+      `select enabled from public.tenant_modules where organization_id = $1 and module_key = 'variation.artcraft'`,
+      [artOrgId],
+    );
+    assert.equal(artModRes.rows[0]?.enabled, true);
 
     // Test all down migrations in reverse order, then re-apply up migrations
     const downFiles = upFiles

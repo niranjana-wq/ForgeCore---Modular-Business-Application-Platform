@@ -2,6 +2,7 @@ import type { getSupabaseAdmin } from '../lib/supabase-admin.ts';
 import { mergeVariationCatalog } from '../apps/variations/registry.ts';
 import { canTransitionLeadStage, type LeadStage } from '../../apps/leadflow/src/index.ts';
 import { canTransitionLeaveStatus, type LeaveRequestStatus } from '../../apps/hrflow/src/index.ts';
+import { canTransitionArtCraftStage, type ArtCraftStage } from '../../apps/artcraft/src/index.ts';
 
 export interface ValidationFailure {
   status: number;
@@ -86,6 +87,18 @@ export async function validateRecordCreateRules(params: {
     }
     if ((status === 'approved' || status === 'rejected') && !perms.includes('leave.approve')) {
       return { status: 403, code: 'FORBIDDEN', message: 'Missing required permission "leave.approve".' };
+    }
+  }
+
+  if (moduleKey === 'variation.artcraft') {
+    if (!perms.includes('artcraft.create')) {
+      return { status: 403, code: 'FORBIDDEN', message: 'Missing required permission "artcraft.create".' };
+    }
+    if (status === 'client_review' && !perms.includes('artcraft.review')) {
+      return { status: 403, code: 'FORBIDDEN', message: 'Missing required permission "artcraft.review".' };
+    }
+    if ((status === 'approved' || status === 'archived') && !perms.includes('artcraft.publish')) {
+      return { status: 403, code: 'FORBIDDEN', message: 'Missing required permission "artcraft.publish".' };
     }
   }
 
@@ -178,6 +191,36 @@ export async function validateRecordUpdateRules(params: {
     }
   }
 
+  if (moduleKey === 'variation.artcraft') {
+    if (
+      nextStatus &&
+      nextStatus === 'client_review' &&
+      nextStatus !== previous.status &&
+      !perms.includes('artcraft.review')
+    ) {
+      return { status: 403, code: 'FORBIDDEN', message: 'Missing required permission "artcraft.review".' };
+    }
+    if (
+      nextStatus &&
+      (nextStatus === 'approved' || nextStatus === 'archived') &&
+      nextStatus !== previous.status &&
+      !perms.includes('artcraft.publish')
+    ) {
+      return { status: 403, code: 'FORBIDDEN', message: 'Missing required permission "artcraft.publish".' };
+    }
+    if (
+      !perms.includes('artcraft.create') &&
+      !perms.includes('artcraft.review') &&
+      !perms.includes('artcraft.publish')
+    ) {
+      return {
+        status: 403,
+        code: 'FORBIDDEN',
+        message: 'Missing ArtCraft write permission ("artcraft.create", "artcraft.review", or "artcraft.publish").',
+      };
+    }
+  }
+
   if (nextStatus) {
     const moduleSpec = await getModuleAllowedStatuses(params.supabase, params.orgId, moduleKey);
     if (moduleSpec && !moduleSpec.statuses.includes(nextStatus)) {
@@ -208,6 +251,16 @@ export async function validateRecordUpdateRules(params: {
           message: `Invalid HRFlow leave transition from "${previous.status}" to "${nextStatus}".`,
         };
       }
+      if (
+        moduleKey === 'variation.artcraft' &&
+        !canTransitionArtCraftStage(previous.status as ArtCraftStage, nextStatus as ArtCraftStage)
+      ) {
+        return {
+          status: 422,
+          code: 'INVALID_TRANSITION',
+          message: `Invalid ArtCraft stage transition from "${previous.status}" to "${nextStatus}".`,
+        };
+      }
     }
   }
 
@@ -228,6 +281,9 @@ export function validateRecordDeleteRules(permissions: string[], moduleKey: stri
       code: 'FORBIDDEN',
       message: 'Missing required permission "employees.write" or "leave.approve".',
     };
+  }
+  if (moduleKey === 'variation.artcraft' && !permissions.includes('artcraft.publish')) {
+    return { status: 403, code: 'FORBIDDEN', message: 'Missing required permission "artcraft.publish".' };
   }
   return null;
 }

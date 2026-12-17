@@ -17,41 +17,69 @@ let running = true;
 
 export async function runWorkerCycle(options?: {
   workerId?: string;
+  workerMode?: 'cloud' | 'local';
+  deviceId?: string | null;
+  capabilities?: string[];
   leaseSeconds?: number;
   pollIntervalMs?: number;
 }) {
   const runtime = loadRuntimeConfig();
   const workerId = options?.workerId ?? runtime.WORKER_ID;
+  const workerMode = options?.workerMode ?? runtime.WORKER_MODE;
+  const deviceId =
+    options?.deviceId !== undefined
+      ? options.deviceId
+      : runtime.WORKER_DEVICE_ID
+        ? runtime.WORKER_DEVICE_ID
+        : null;
+  const capabilities = options?.capabilities ?? runtime.workerCapabilities;
   const leaseSeconds = options?.leaseSeconds ?? runtime.WORKER_LEASE_SECONDS;
   const pollIntervalMs = options?.pollIntervalMs ?? runtime.WORKER_POLL_INTERVAL_MS;
 
   if (!isSupabaseServerConfigured()) {
-    logger.debug('Worker idle: Supabase server credentials not configured.', { workerId });
+    logger.debug('Worker idle: Supabase server credentials not configured.', { workerId, workerMode });
     return { outbox: { scanned: 0, completed: 0, failed: 0, skippedDuplicate: 0 }, jobs: { scanned: 0, completed: 0, failed: 0, reclaimed: 0 } };
   }
+
+  const capabilityRecord = {
+    outbox: true,
+    jobs: true,
+    skipLocked: true,
+    workerMode,
+    deviceId,
+    list: capabilities,
+  };
 
   await upsertWorkerHeartbeat({
     workerId,
     status: 'online',
+    workerMode,
+    deviceId,
     pollIntervalMs,
     leaseSeconds,
-    capabilities: { outbox: true, jobs: true, skipLocked: true },
+    capabilities: capabilityRecord,
   });
 
   await cleanupExpiredSecurityRecords().catch(() => undefined);
 
   const started = performance.now();
-  const outboxResult = await processOutboxBatchAcrossTenants({
-    workerId,
-    limit: 50,
-    leaseSeconds,
-  });
+  const outboxResult =
+    workerMode === 'local'
+      ? { scanned: 0, completed: 0, failed: 0, skippedDuplicate: 0 }
+      : await processOutboxBatchAcrossTenants({
+          workerId,
+          limit: 50,
+          leaseSeconds,
+        });
 
   const jobResult = running
     ? await processBackgroundJobsBatchAcrossTenants({
         workerId,
         limit: 20,
         leaseSeconds,
+        workerMode,
+        deviceId,
+        capabilities,
       })
     : { scanned: 0, completed: 0, failed: 0, reclaimed: 0 };
 
@@ -64,8 +92,11 @@ export async function runWorkerCycle(options?: {
     await upsertWorkerHeartbeat({
       workerId,
       status: 'online',
+      workerMode,
+      deviceId,
       pollIntervalMs,
       leaseSeconds,
+      capabilities: capabilityRecord,
       outboxCompletedDelta: outboxResult.completed,
       outboxFailedDelta: outboxResult.failed,
       jobsCompletedDelta: jobResult.completed,
@@ -74,8 +105,10 @@ export async function runWorkerCycle(options?: {
   }
 
   if (outboxResult.scanned > 0 || jobResult.scanned > 0) {
-    logger.info('Worker cycle processed global queues', {
+    logger.info('Worker cycle processed queues', {
       workerId,
+      workerMode,
+      deviceId,
       durationMs: Number((performance.now() - started).toFixed(2)),
       outbox: outboxResult,
       jobs: jobResult,
@@ -88,6 +121,9 @@ export async function runWorkerCycle(options?: {
 export async function startWorker() {
   logger.info('ForgeCore background worker starting', {
     workerId: config.WORKER_ID,
+    workerMode: config.WORKER_MODE,
+    deviceId: config.WORKER_DEVICE_ID || null,
+    capabilities: config.workerCapabilities,
     pollIntervalMs: config.WORKER_POLL_INTERVAL_MS,
     leaseSeconds: config.WORKER_LEASE_SECONDS,
   });
@@ -114,6 +150,9 @@ export async function startWorker() {
     try {
       await runWorkerCycle({
         workerId: config.WORKER_ID,
+        workerMode: config.WORKER_MODE,
+        deviceId: config.WORKER_DEVICE_ID || null,
+        capabilities: config.workerCapabilities,
         leaseSeconds: config.WORKER_LEASE_SECONDS,
         pollIntervalMs: config.WORKER_POLL_INTERVAL_MS,
       });
@@ -134,7 +173,10 @@ export async function startWorker() {
     });
   }
 
-  await markWorkerStopped(config.WORKER_ID);
+  await markWorkerStopped(config.WORKER_ID, {
+    workerMode: config.WORKER_MODE,
+    deviceId: config.WORKER_DEVICE_ID || null,
+  });
   logger.info('ForgeCore background worker stopped cleanly', { workerId: config.WORKER_ID });
 }
 

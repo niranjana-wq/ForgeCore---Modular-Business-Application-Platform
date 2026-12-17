@@ -69,6 +69,8 @@ function isMissingRpcError(err: { code?: string; message?: string } | null | und
 export async function upsertWorkerHeartbeat(params: {
   workerId: string;
   status?: 'online' | 'draining' | 'stopped';
+  workerMode?: 'cloud' | 'local';
+  deviceId?: string | null;
   pollIntervalMs?: number;
   leaseSeconds?: number;
   capabilities?: Record<string, unknown>;
@@ -79,12 +81,19 @@ export async function upsertWorkerHeartbeat(params: {
 }): Promise<void> {
   if (!isSupabaseServerConfigured()) return;
   const supabase = getSupabaseAdmin();
+  const cfg = loadRuntimeConfig();
   const hostname = os.hostname();
   const pid = process.pid;
   const status = params.status ?? 'online';
+  const workerMode = params.workerMode ?? cfg.WORKER_MODE;
+  const deviceId = params.deviceId !== undefined ? params.deviceId : cfg.WORKER_DEVICE_ID || null;
   const pollIntervalMs = params.pollIntervalMs ?? 5000;
   const leaseSeconds = params.leaseSeconds ?? 30;
-  const capabilities = params.capabilities ?? { outbox: true, jobs: true };
+  const capabilities = params.capabilities ?? {
+    outbox: true,
+    jobs: true,
+    list: cfg.workerCapabilities,
+  };
 
   try {
     const { error } = await supabase.rpc('tx_upsert_worker_heartbeat', {
@@ -99,6 +108,8 @@ export async function upsertWorkerHeartbeat(params: {
       p_jobs_failed_delta: params.jobsFailedDelta ?? 0,
       p_outbox_completed_delta: params.outboxCompletedDelta ?? 0,
       p_outbox_failed_delta: params.outboxFailedDelta ?? 0,
+      p_worker_mode: workerMode,
+      p_device_id: deviceId,
     });
 
     if (error && isMissingRpcError(error)) {
@@ -111,6 +122,8 @@ export async function upsertWorkerHeartbeat(params: {
             hostname,
             pid,
             status,
+            worker_mode: workerMode,
+            device_id: deviceId,
             capabilities_json: capabilities,
             poll_interval_ms: pollIntervalMs,
             lease_seconds: leaseSeconds,
@@ -126,8 +139,16 @@ export async function upsertWorkerHeartbeat(params: {
   }
 }
 
-export async function markWorkerStopped(workerId: string): Promise<void> {
-  await upsertWorkerHeartbeat({ workerId, status: 'stopped' });
+export async function markWorkerStopped(
+  workerId: string,
+  options?: { workerMode?: 'cloud' | 'local'; deviceId?: string | null },
+): Promise<void> {
+  await upsertWorkerHeartbeat({
+    workerId,
+    status: 'stopped',
+    workerMode: options?.workerMode,
+    deviceId: options?.deviceId,
+  });
 }
 
 export async function enqueueOutboxEvent(params: {
@@ -672,13 +693,56 @@ async function renewJobLease(params: {
   }
 }
 
+function jobMatchesWorkerRouting(
+  job: Record<string, unknown>,
+  routing: {
+    workerMode: 'cloud' | 'local';
+    deviceId: string | null;
+    capabilities: string[];
+  },
+): boolean {
+  const target = String(job.execution_target ?? 'any');
+  if (target !== 'any' && target !== routing.workerMode) {
+    return false;
+  }
+  const targetDevice =
+    typeof job.target_device_id === 'string' && job.target_device_id.trim()
+      ? job.target_device_id.trim()
+      : null;
+  if (targetDevice && targetDevice !== routing.deviceId) {
+    return false;
+  }
+  const required = Array.isArray(job.required_capabilities)
+    ? job.required_capabilities.map((c) => String(c).trim().toLowerCase()).filter(Boolean)
+    : [];
+  if (required.length > 0) {
+    const capSet = new Set(routing.capabilities.map((c) => c.trim().toLowerCase()));
+    if (!required.every((cap) => capSet.has(cap))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 async function claimBackgroundJobsAtomically(params: {
   workerId: string;
   limit: number;
   leaseSeconds: number;
   organizationId: number | null;
+  workerMode?: 'cloud' | 'local';
+  deviceId?: string | null;
+  capabilities?: string[];
 }): Promise<{ job: Record<string, unknown>; reclaimed: boolean }[]> {
   const supabase = getSupabaseAdmin();
+  const cfg = loadRuntimeConfig();
+  const workerMode = params.workerMode ?? cfg.WORKER_MODE;
+  const deviceId =
+    params.deviceId !== undefined
+      ? params.deviceId
+      : cfg.WORKER_DEVICE_ID
+        ? cfg.WORKER_DEVICE_ID
+        : null;
+  const capabilities = params.capabilities ?? cfg.workerCapabilities;
   const started = performance.now();
 
   const { data: rpcRows, error: rpcErr } = await supabase.rpc('tx_claim_background_jobs', {
@@ -686,6 +750,9 @@ async function claimBackgroundJobsAtomically(params: {
     p_limit: params.limit,
     p_lease_seconds: params.leaseSeconds,
     p_organization_id: params.organizationId,
+    p_worker_mode: workerMode,
+    p_device_id: deviceId,
+    p_capabilities: capabilities,
   });
 
   if (!rpcErr && Array.isArray(rpcRows)) {
@@ -700,7 +767,7 @@ async function claimBackgroundJobsAtomically(params: {
     return [];
   }
 
-  // Rolling-upgrade CAS fallback if migration 012 RPC is not yet present
+  // Rolling-upgrade CAS fallback if migration 012/015 RPC is not yet present
   const leaseMs = params.leaseSeconds * 1000;
   const nowIso = new Date().toISOString();
   const nowMs = Date.now();
@@ -710,7 +777,7 @@ async function claimBackgroundJobsAtomically(params: {
     .select('*')
     .in('status', ['queued', 'failed', 'running'])
     .order('created_at', { ascending: true })
-    .limit(params.limit);
+    .limit(params.limit * 2);
 
   if (params.organizationId !== null) {
     query = query.eq('organization_id', params.organizationId);
@@ -721,16 +788,21 @@ async function claimBackgroundJobsAtomically(params: {
     return [];
   }
 
-  const dueJobs = (candidateJobs ?? []).filter((job) => {
-    if (job.status === 'running') {
-      if (!job.lease_expires_at) return false;
-      const leaseExpMs = Date.parse(String(job.lease_expires_at));
-      return !Number.isNaN(leaseExpMs) && leaseExpMs <= nowMs;
-    }
-    if (!job.scheduled_at) return true;
-    const schedMs = Date.parse(String(job.scheduled_at));
-    return Number.isNaN(schedMs) || schedMs <= nowMs;
-  });
+  const dueJobs = (candidateJobs ?? [])
+    .filter((job) => {
+      if (!jobMatchesWorkerRouting(job as Record<string, unknown>, { workerMode, deviceId, capabilities })) {
+        return false;
+      }
+      if (job.status === 'running') {
+        if (!job.lease_expires_at) return false;
+        const leaseExpMs = Date.parse(String(job.lease_expires_at));
+        return !Number.isNaN(leaseExpMs) && leaseExpMs <= nowMs;
+      }
+      if (!job.scheduled_at) return true;
+      const schedMs = Date.parse(String(job.scheduled_at));
+      return Number.isNaN(schedMs) || schedMs <= nowMs;
+    })
+    .slice(0, params.limit);
 
   const out: { job: Record<string, unknown>; reclaimed: boolean }[] = [];
   for (const job of dueJobs) {
@@ -874,6 +946,9 @@ export async function processBackgroundJobsForOrganization(params: {
   organizationId: number;
   workerId?: string;
   leaseSeconds?: number;
+  workerMode?: 'cloud' | 'local';
+  deviceId?: string | null;
+  capabilities?: string[];
 }) {
   const cfg = loadRuntimeConfig();
   const workerId = params.workerId ?? cfg.WORKER_ID;
@@ -883,6 +958,9 @@ export async function processBackgroundJobsForOrganization(params: {
     limit: 20,
     leaseSeconds,
     organizationId: params.organizationId,
+    workerMode: params.workerMode ?? 'cloud',
+    deviceId: params.deviceId ?? null,
+    capabilities: params.capabilities ?? cfg.workerCapabilities,
   });
 
   let completed = 0;
@@ -907,13 +985,20 @@ export async function processBackgroundJobsBatchAcrossTenants(params: {
   workerId: string;
   limit?: number;
   leaseSeconds?: number;
+  workerMode?: 'cloud' | 'local';
+  deviceId?: string | null;
+  capabilities?: string[];
 }) {
+  const cfg = loadRuntimeConfig();
   const leaseSeconds = params.leaseSeconds ?? 30;
   const claimedJobs = await claimBackgroundJobsAtomically({
     workerId: params.workerId,
     limit: params.limit ?? 20,
     leaseSeconds,
     organizationId: null,
+    workerMode: params.workerMode ?? cfg.WORKER_MODE,
+    deviceId: params.deviceId !== undefined ? params.deviceId : cfg.WORKER_DEVICE_ID || null,
+    capabilities: params.capabilities ?? cfg.workerCapabilities,
   });
 
   let completed = 0;
@@ -991,6 +1076,9 @@ export async function sweepPendingOutbox(): Promise<void> {
       workerId: `${cfg.WORKER_ID}-api-sweep`,
       limit: 20,
       leaseSeconds: cfg.WORKER_LEASE_SECONDS,
+      workerMode: 'cloud',
+      deviceId: null,
+      capabilities: cfg.workerCapabilities,
     });
   } catch {
     // Worker sweep stays non-fatal if upstream DB is briefly unavailable

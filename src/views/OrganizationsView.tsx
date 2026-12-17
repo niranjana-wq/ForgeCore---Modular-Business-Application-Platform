@@ -153,6 +153,7 @@ export const OrganizationsView: React.FC<OrganizationsViewProps> = ({
                   <option value="core">Core Foundation</option>
                   <option value="leadflow">LeadFlow</option>
                   <option value="hrflow">HRFlow</option>
+                  <option value="artcraft">ArtCraft Studio</option>
                 </Select>
               </div>
             </div>

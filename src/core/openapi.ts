@@ -60,7 +60,7 @@ export function buildOpenApiSpec(basePath = '/api/v1') {
                   required: ['name'],
                   properties: {
                     name: { type: 'string', minLength: 1, maxLength: 120 },
-                    appProfile: { type: 'string', enum: ['core', 'leadflow', 'hrflow'] },
+                    appProfile: { type: 'string', enum: ['core', 'leadflow', 'hrflow', 'artcraft'] },
                     slug: { type: 'string' },
                   },
                 },
@@ -170,17 +170,29 @@ export function buildOpenApiSpec(basePath = '/api/v1') {
       '/tenants/sync/conflicts/{conflictId}/resolve': {
         post: { summary: 'Resolve sync conflict via local, server, or merge strategy' },
       },
+      '/tenants/ai/extract': {
+        post: { summary: 'Extract structured domain record from image OCR, PDF, voice audio, or text note into review queue' },
+      },
+      '/tenants/ai/reviews': {
+        get: { summary: 'List AI extraction human review queue items for active organization' },
+      },
+      '/tenants/ai/reviews/{reviewId}/approve': {
+        post: { summary: 'Approve AI review item and transactionally create a validated tenant record' },
+      },
+      '/tenants/ai/reviews/{reviewId}/reject': {
+        post: { summary: 'Reject AI review item and record audit entry' },
+      },
       '/tenants/outbox': { get: { summary: 'List transactional outbox events' } },
       '/tenants/outbox/dispatch': { post: { summary: 'Dispatch pending outbox events' } },
       '/tenants/outbox/{id}/retry': { post: { summary: 'Retry failed or dead-letter outbox event' } },
       '/tenants/jobs': {
-        get: { summary: 'List durable background jobs for active organization' },
-        post: { summary: 'Enqueue idempotent background job' },
+        get: { summary: 'List durable background jobs with optional ?executionTarget and ?status routing filters' },
+        post: { summary: 'Enqueue idempotent background job with optional local/cloud executionTarget, targetDeviceId, and requiredCapabilities' },
       },
       '/tenants/jobs/{jobId}/cancel': { post: { summary: 'Cancel queued background job' } },
       '/tenants/jobs/{jobId}/retry': { post: { summary: 'Re-queue failed or dead-letter background job' } },
       '/tenants/workers': {
-        get: { summary: 'Inspect active/stale worker_nodes, queue depth, and oldest pending ages' },
+        get: { summary: 'Inspect active/stale cloud and local worker_nodes (?workerMode), queue depth, and oldest pending ages' },
       },
       '/tenants/notifications': {
         get: { summary: 'List notification delivery records using keyset cursor pagination (?cursor, ?limit)' },
