@@ -14,7 +14,23 @@ if (-not (Test-Path $BackupFile)) {
 }
 
 Write-Host "Restoring PostgreSQL backup from $BackupFile..."
-pg_restore --clean --if-exists --no-owner --no-acl --dbname="$DatabaseUrl" "$BackupFile"
+$restoreArgs = @("--no-owner", "--no-acl", "--exit-on-error")
+$psqlCmd = Get-Command psql -ErrorAction SilentlyContinue
+if ($psqlCmd) {
+  $objCountRaw = & psql "$DatabaseUrl" -v ON_ERROR_STOP=1 -tAc "SELECT ((SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname IN ('public', 'auth') AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')) + (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname IN ('public', 'auth')));"
+  if ($LASTEXITCODE -ne 0) {
+    Write-Error "Failed to inspect target database before restore (exit code $LASTEXITCODE)"
+    exit $LASTEXITCODE
+  }
+  $objCount = 0
+  if ([int]::TryParse(($objCountRaw | Out-String).Trim(), [ref]$objCount) -and $objCount -gt 0) {
+    $restoreArgs += @("--clean", "--if-exists")
+  }
+} else {
+  $restoreArgs += @("--clean", "--if-exists")
+}
+
+& pg_restore @restoreArgs --dbname="$DatabaseUrl" "$BackupFile"
 if ($LASTEXITCODE -ne 0) {
   Write-Error "pg_restore failed with exit code $LASTEXITCODE"
   exit $LASTEXITCODE

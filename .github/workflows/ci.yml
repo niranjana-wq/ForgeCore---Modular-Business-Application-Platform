@@ -10,7 +10,7 @@ jobs:
   secret-and-dependency-scan:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Check for tracked .env or hardcoded secrets
         run: |
           if git ls-files | grep -E '(^|/)\.env$'; then
@@ -25,7 +25,7 @@ jobs:
             echo "ERROR: Potential non-empty credential assignment detected in tracked file"
             exit 1
           fi
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: '22'
           cache: 'npm'
@@ -45,14 +45,14 @@ jobs:
           - 5432:5432
         options: >-
           --health-cmd="pg_isready -U forgecore -d forgecore_test"
-          --health-interval=10s
+          --health-interval=5s
           --health-timeout=5s
-          --health-retries=5
+          --health-retries=10
     env:
       DATABASE_URL: postgresql://forgecore:forgecore_dev_password@localhost:5432/forgecore_test
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: '22'
           cache: 'npm'
@@ -67,12 +67,15 @@ jobs:
           if command -v pg_dump >/dev/null 2>&1; then
             PG_MAJOR="$(pg_dump --version | sed -n 's/.* \([0-9][0-9]*\)\..*/\1/p' | head -n 1)"
           fi
-          if [ -z "$PG_MAJOR" ] || [ "$PG_MAJOR" -lt 16 ]; then
+          if [ -z "$PG_MAJOR" ] || [ "$PG_MAJOR" -lt 16 ] || ! command -v pg_restore >/dev/null 2>&1 || ! command -v psql >/dev/null 2>&1; then
             sudo apt-get update
             sudo apt-get install -y postgresql-common
             sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
             sudo apt-get install -y postgresql-client-16
           fi
+          pg_dump --version
+          pg_restore --version
+          pg_isready -h localhost -p 5432 -U forgecore -d postgres
           psql "postgresql://forgecore:forgecore_dev_password@localhost:5432/postgres" -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS forgecore_migrate_test;"
           psql "postgresql://forgecore:forgecore_dev_password@localhost:5432/postgres" -v ON_ERROR_STOP=1 -c "CREATE DATABASE forgecore_migrate_test;"
           MIGRATE_DB_URL="postgresql://forgecore:forgecore_dev_password@localhost:5432/forgecore_migrate_test"
@@ -93,13 +96,16 @@ jobs:
           BACKUP_FILE="$(ls -1t /tmp/fc-backups/*.dump | head -n 1)"
           psql "postgresql://forgecore:forgecore_dev_password@localhost:5432/postgres" -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS forgecore_restore_test;"
           psql "postgresql://forgecore:forgecore_dev_password@localhost:5432/postgres" -v ON_ERROR_STOP=1 -c "CREATE DATABASE forgecore_restore_test;"
-          bash scripts/db-restore.sh "$BACKUP_FILE" "postgresql://forgecore:forgecore_dev_password@localhost:5432/forgecore_restore_test"
           RESTORE_URL="postgresql://forgecore:forgecore_dev_password@localhost:5432/forgecore_restore_test"
-          MIG_COUNT="$(psql "$RESTORE_URL" -tAc "SELECT count(*) FROM public.schema_migrations;")"
-          PERM_COUNT="$(psql "$RESTORE_URL" -tAc "SELECT count(*) FROM public.permissions WHERE organization_id IS NULL;")"
-          ORG_COUNT="$(psql "$RESTORE_URL" -tAc "SELECT count(*) FROM public.organizations;")"
-          echo "Restored counts: migrations=$MIG_COUNT permissions=$PERM_COUNT orgs=$ORG_COUNT"
+          bash scripts/db-restore.sh "$BACKUP_FILE" "$RESTORE_URL"
+          MIG_COUNT="$(psql "$RESTORE_URL" -v ON_ERROR_STOP=1 -tAc "SELECT count(*) FROM public.schema_migrations;")"
+          PERM_COUNT="$(psql "$RESTORE_URL" -v ON_ERROR_STOP=1 -tAc "SELECT count(*) FROM public.permissions WHERE organization_id IS NULL;")"
+          ORG_COUNT="$(psql "$RESTORE_URL" -v ON_ERROR_STOP=1 -tAc "SELECT count(*) FROM public.organizations;")"
+          echo "Restored counts (clean DB): migrations=$MIG_COUNT permissions=$PERM_COUNT orgs=$ORG_COUNT"
           [ "$MIG_COUNT" -ge 16 ] && [ "$PERM_COUNT" -ge 23 ] && [ "$ORG_COUNT" -ge 2 ]
+          bash scripts/db-restore.sh "$BACKUP_FILE" "$RESTORE_URL"
+          ORG_COUNT_AFTER_OVERWRITE="$(psql "$RESTORE_URL" -v ON_ERROR_STOP=1 -tAc "SELECT count(*) FROM public.organizations;")"
+          [ "$ORG_COUNT_AFTER_OVERWRITE" -eq "$ORG_COUNT" ]
       - name: Verify Playwright E2E tests
         run: |
           npx playwright install --with-deps chromium
@@ -109,7 +115,7 @@ jobs:
     needs: [secret-and-dependency-scan, validate-and-live-db]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: docker/setup-buildx-action@v3
       - uses: docker/build-push-action@v6
         with:
