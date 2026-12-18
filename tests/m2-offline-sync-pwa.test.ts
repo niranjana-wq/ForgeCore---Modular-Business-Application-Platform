@@ -48,6 +48,13 @@ test('M2: Migration 013 + PWA manifest & icons exist cleanly on disk', async () 
   assert.match(m13Down, /drop table if exists public\.sync_conflicts/i);
   assert.match(m13Down, /drop table if exists public\.paired_devices/i);
 
+  const liveTestSource = await fs.readFile(path.resolve(process.cwd(), 'tests/db.live.test.ts'), 'utf8');
+  assert.doesNotMatch(
+    liveTestSource,
+    /row_to_json\s*\(\s*public\.tx_(create|update)_tenant_record\b/i,
+    'tx_create_tenant_record and tx_update_tenant_record already return jsonb; wrapping in row_to_json() fails in PostgreSQL 16',
+  );
+
   for (const icon of [
     'public/icon.svg',
     'public/pwa-192x192.png',

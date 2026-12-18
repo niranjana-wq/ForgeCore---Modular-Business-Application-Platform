@@ -423,20 +423,20 @@ test('Live PostgreSQL: migrations up/down, RLS cross-tenant isolation, and audit
     }
 
     const versionedRecRes = await client.query<{ rec: { id: number; version: number } }>(
-      `select row_to_json(public.tx_create_tenant_record(
+      `select public.tx_create_tenant_record(
          $1, 'core.records', 'M2 Versioned', 'open', '{}'::jsonb,
          'uid-a', null, 'tx@live.test', 'corr-m2-1', 'live-m2-evt-1', '[]'::jsonb, '{}'::jsonb
-       )) as rec`,
+       ) as rec`,
       [orgA],
     );
     const vRecId = Number(versionedRecRes.rows[0].rec.id);
     assert.equal(Number(versionedRecRes.rows[0].rec.version), 1);
 
     const updatedRecRes = await client.query<{ rec: { version: number } }>(
-      `select row_to_json(public.tx_update_tenant_record(
+      `select public.tx_update_tenant_record(
          $1, $2, 'M2 Versioned v2', null, false, '{}'::jsonb,
          null, 'tx@live.test', 'corr-m2-2', '[]'::jsonb, '{}'::jsonb, 1
-       )) as rec`,
+       ) as rec`,
       [orgA, vRecId],
     );
     assert.equal(Number(updatedRecRes.rows[0].rec.version), 2);
