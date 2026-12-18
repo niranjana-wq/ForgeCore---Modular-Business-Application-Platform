@@ -7,5 +7,6 @@ drop policy if exists notification_preferences_tenant_all on public.notification
 drop policy if exists module_installations_tenant_all on public.module_installations;
 drop policy if exists processed_events_tenant_all on public.processed_events;
 drop policy if exists background_jobs_tenant_all on public.background_jobs;
+drop policy if exists org_memberships_tenant_select on public.organization_memberships;
 drop function if exists public.has_tenant_access(bigint) cascade;
 drop function if exists public.current_app_org_id() cascade;

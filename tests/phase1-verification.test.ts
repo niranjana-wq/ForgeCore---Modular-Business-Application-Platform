@@ -93,6 +93,7 @@ test('Priority 1: Migration SQL contracts (001-005 + down) and runtime config/lo
 
   const m004 = fs.readFileSync(path.join(migDir, '004_rls_and_audit_immutability.sql'), 'utf8');
   assert.match(m004, /has_tenant_access/i);
+  assert.match(m004, /org_memberships_tenant_select[\s\S]*auth\.uid\(\)::text/i);
   assert.match(m004, /trg_audit_logs_immutable/i);
   assert.match(m004, /revoked_sessions enable row level security/i);
 

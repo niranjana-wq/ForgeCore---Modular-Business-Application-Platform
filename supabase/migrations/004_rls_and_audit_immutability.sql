@@ -43,7 +43,16 @@ create policy tenant_records_member_all on public.tenant_records
 
 drop policy if exists org_memberships_tenant_select on public.organization_memberships;
 create policy org_memberships_tenant_select on public.organization_memberships
-  for select to authenticated using (public.has_tenant_access(organization_id));
+  for select to authenticated
+  using (
+    public.has_tenant_access(organization_id)
+    and exists (
+      select 1
+      from public.users u
+      where u.id = user_id
+        and u.uid = auth.uid()::text
+    )
+  );
 
 drop policy if exists tenant_modules_tenant_all on public.tenant_modules;
 create policy tenant_modules_tenant_all on public.tenant_modules

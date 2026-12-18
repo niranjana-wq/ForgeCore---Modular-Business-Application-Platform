@@ -232,27 +232,132 @@ test('Live PostgreSQL: migrations up/down, RLS cross-tenant isolation, and audit
       [orgA, orgB, multiUserId],
     );
 
+    // Regression: duplicate (organization_id, user_id) membership must be rejected by unique constraint
+    await assert.rejects(
+      () =>
+        client.query(
+          `insert into public.organization_memberships (organization_id, user_id, status)
+           values ($1, $2, 'active')`,
+          [orgA, multiUserId],
+        ),
+      /unique|duplicate key/i,
+      'duplicate membership for same (organization_id, user_id) must be rejected',
+    );
+    const dupCountRes = await client.query<{ cnt: number }>(
+      `select count(*)::int as cnt
+         from public.organization_memberships
+        where organization_id = $1 and user_id = $2`,
+      [orgA, multiUserId],
+    );
+    assert.equal(dupCountRes.rows[0].cnt, 1);
+
     await client.query('begin');
     await client.query('set local role authenticated');
     await client.query(`select set_config('request.jwt.claim.sub', $1, true)`, [multiUid]);
-    const bothMemberships = await client.query<{ organization_id: number }>(
-      'select organization_id from public.organization_memberships order by organization_id asc',
+
+    // Without WHERE clause, RLS itself must return only multiUserId's memberships (never viewerUserId's Org A row)
+    const rlsOnlyMemberships = await client.query<{ organization_id: number; user_id: number }>(
+      'select organization_id, user_id from public.organization_memberships order by organization_id asc',
+    );
+    assert.deepEqual(
+      rlsOnlyMemberships.rows.map((r) => ({
+        organizationId: Number(r.organization_id),
+        userId: Number(r.user_id),
+      })),
+      [orgA, orgB]
+        .sort((a, b) => a - b)
+        .map((id) => ({ organizationId: id, userId: multiUserId })),
+      'dual-org member sees only their own two memberships when app.organization_id is unset',
+    );
+
+    // Explicitly filtered query for intended user matches
+    const bothMemberships = await client.query<{ organization_id: number; user_id: number }>(
+      'select organization_id, user_id from public.organization_memberships where user_id = $1 order by organization_id asc',
+      [multiUserId],
     );
     assert.deepEqual(
       bothMemberships.rows.map((r) => Number(r.organization_id)),
       [orgA, orgB].sort((a, b) => a - b),
       'dual-org member sees both memberships when app.organization_id is unset',
     );
+    assert.equal(
+      bothMemberships.rows.every((r) => Number(r.user_id) === multiUserId),
+      true,
+    );
+
+    // Cross-user isolation within same org: multiUid cannot see viewerUserId's Org A membership
+    const otherUserRows = await client.query<{ id: number }>(
+      'select id from public.organization_memberships where user_id = $1',
+      [viewerUserId],
+    );
+    assert.equal(otherUserRows.rows.length, 0, 'member must not read another user membership via RLS');
+
+    // app.organization_id = Org A isolates to Org A
     await client.query(`select set_config('app.organization_id', $1, true)`, [String(orgA)]);
-    const scopedMemberships = await client.query<{ organization_id: number }>(
-      'select organization_id from public.organization_memberships',
+    const scopedMembershipsA = await client.query<{ organization_id: number; user_id: number }>(
+      'select organization_id, user_id from public.organization_memberships where user_id = $1',
+      [multiUserId],
     );
     assert.deepEqual(
-      scopedMemberships.rows.map((r) => Number(r.organization_id)),
-      [orgA],
+      scopedMembershipsA.rows.map((r) => ({
+        organizationId: Number(r.organization_id),
+        userId: Number(r.user_id),
+      })),
+      [{ organizationId: orgA, userId: multiUserId }],
       'has_tenant_access() must isolate dual-org member to app.organization_id = Org A',
     );
+
+    // app.organization_id = Org B isolates to Org B
+    await client.query(`select set_config('app.organization_id', $1, true)`, [String(orgB)]);
+    const scopedMembershipsB = await client.query<{ organization_id: number; user_id: number }>(
+      'select organization_id, user_id from public.organization_memberships where user_id = $1',
+      [multiUserId],
+    );
+    assert.deepEqual(
+      scopedMembershipsB.rows.map((r) => ({
+        organizationId: Number(r.organization_id),
+        userId: Number(r.user_id),
+      })),
+      [{ organizationId: orgB, userId: multiUserId }],
+      'has_tenant_access() must isolate dual-org member to app.organization_id = Org B',
+    );
     await client.query('commit');
+
+    // Cross-tenant isolation for single-org viewerUid: never sees Org B whether app.organization_id is unset or set to Org B
+    await client.query('begin');
+    await client.query('set local role authenticated');
+    await client.query(`select set_config('request.jwt.claim.sub', $1, true)`, [viewerUid]);
+    const viewerUnscoped = await client.query<{ organization_id: number; user_id: number }>(
+      'select organization_id, user_id from public.organization_memberships order by organization_id asc',
+    );
+    assert.deepEqual(
+      viewerUnscoped.rows.map((r) => ({
+        organizationId: Number(r.organization_id),
+        userId: Number(r.user_id),
+      })),
+      [{ organizationId: orgA, userId: viewerUserId }],
+      'single-org viewer sees only their own Org A membership when app.organization_id is unset',
+    );
+    await client.query(`select set_config('app.organization_id', $1, true)`, [String(orgB)]);
+    const viewerCrossTenant = await client.query<{ organization_id: number }>(
+      'select organization_id from public.organization_memberships',
+    );
+    assert.equal(
+      viewerCrossTenant.rows.length,
+      0,
+      'single-org viewer scoped to foreign Org B must see 0 memberships',
+    );
+    await assert.rejects(
+      () =>
+        client.query(
+          `insert into public.organization_memberships (organization_id, user_id, status)
+           values ($1, $2, 'active')`,
+          [orgB, viewerUserId],
+        ),
+      /permission denied/i,
+      'authenticated user must not directly insert memberships into foreign org',
+    );
+    await client.query('rollback');
 
     // Verify audit_logs immutability trigger blocks UPDATE and DELETE, and RLS fails closed for unprivileged role
     const auditInsA = await client.query<{ id: number }>(
