@@ -1,5 +1,9 @@
 -- 001_forgecore_schema.down.sql
-drop policy if exists tenant_api_keys_member_select on public.tenant_api_keys;
+do $$ begin
+  if to_regclass('public.tenant_api_keys') is not null then
+    drop policy if exists tenant_api_keys_member_select on public.tenant_api_keys;
+  end if;
+end $$;
 drop table if exists public.tenant_api_keys;
 drop policy if exists audit_logs_member_select on public.audit_logs;
 drop policy if exists tenant_records_member_all on public.tenant_records;

@@ -102,7 +102,7 @@ jobs:
           [ "$MIG_COUNT" -ge 16 ] && [ "$PERM_COUNT" -ge 23 ] && [ "$ORG_COUNT" -ge 2 ]
       - name: Verify Playwright E2E tests
         run: |
-          npx playwright install chromium
+          npx playwright install --with-deps chromium
           npm run test:e2e
 
   docker-smoke:
