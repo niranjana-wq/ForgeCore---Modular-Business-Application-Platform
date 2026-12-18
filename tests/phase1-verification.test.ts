@@ -2273,10 +2273,15 @@ test('Task 8: Migration 010 constraints/indexes, docker-init-db schema_migration
   assert.match(initScript, /public\.schema_migrations/);
   assert.match(initScript, /INSERT INTO public\.schema_migrations/i);
 
+  const backupSh = fs.readFileSync(path.resolve(process.cwd(), 'scripts/db-backup.sh'), 'utf8');
+  assert.match(backupSh, /server_version_num/);
+  assert.match(backupSh, /CLIENT_MAJOR.*-gt.*SERVER_MAJOR/);
+
   const restoreSh = fs.readFileSync(path.resolve(process.cwd(), 'scripts/db-restore.sh'), 'utf8');
   assert.match(restoreSh, /--exit-on-error/);
   assert.match(restoreSh, /--clean --if-exists/);
   assert.match(restoreSh, /pg_class/);
+  assert.match(restoreSh, /server_version_num/);
 
   const restorePs1 = fs.readFileSync(path.resolve(process.cwd(), 'scripts/db-restore.ps1'), 'utf8');
   assert.match(restorePs1, /--exit-on-error/);
@@ -2287,6 +2292,8 @@ test('Task 8: Migration 010 constraints/indexes, docker-init-db schema_migration
   assert.doesNotMatch(ciYml, /actions\/setup-node@v4/);
   assert.match(ciYml, /actions\/checkout@v5/);
   assert.match(ciYml, /actions\/setup-node@v5/);
+  assert.match(ciYml, /PG_MAJOR:\s*'16'/);
+  assert.match(ciYml, /\/usr\/lib\/postgresql\/\$\{TARGET_PG_MAJOR\}\/bin/);
 
   const db = new InMemorySupabase();
   setSupabaseAdminForTest(db.asSupabaseClient());

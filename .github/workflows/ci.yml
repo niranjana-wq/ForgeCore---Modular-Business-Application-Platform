@@ -49,6 +49,7 @@ jobs:
           --health-timeout=5s
           --health-retries=10
     env:
+      PG_MAJOR: '16'
       DATABASE_URL: postgresql://forgecore:forgecore_dev_password@localhost:5432/forgecore_test
     steps:
       - uses: actions/checkout@v5
@@ -63,19 +64,28 @@ jobs:
       - run: npm run test:ui
       - name: Verify clean migrations, seeding, backup, and restore scripts
         run: |
-          PG_MAJOR=""
-          if command -v pg_dump >/dev/null 2>&1; then
-            PG_MAJOR="$(pg_dump --version | sed -n 's/.* \([0-9][0-9]*\)\..*/\1/p' | head -n 1)"
-          fi
-          if [ -z "$PG_MAJOR" ] || [ "$PG_MAJOR" -lt 16 ] || ! command -v pg_restore >/dev/null 2>&1 || ! command -v psql >/dev/null 2>&1; then
+          TARGET_PG_MAJOR="${PG_MAJOR:-16}"
+          PG_BIN_DIR="/usr/lib/postgresql/${TARGET_PG_MAJOR}/bin"
+          if [ ! -x "${PG_BIN_DIR}/pg_dump" ] || [ ! -x "${PG_BIN_DIR}/pg_restore" ] || [ ! -x "${PG_BIN_DIR}/psql" ]; then
             sudo apt-get update
             sudo apt-get install -y postgresql-common
             sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-            sudo apt-get install -y postgresql-client-16
+            sudo apt-get install -y "postgresql-client-${TARGET_PG_MAJOR}"
           fi
-          pg_dump --version
-          pg_restore --version
+          export PATH="${PG_BIN_DIR}:${PATH}"
+          echo "${PG_BIN_DIR}" >> "$GITHUB_PATH"
           pg_isready -h localhost -p 5432 -U forgecore -d postgres
+          PG_DUMP_VER="$(pg_dump --version)"
+          PG_RESTORE_VER="$(pg_restore --version)"
+          PSQL_VER="$(psql --version)"
+          PG_DUMP_MAJOR="$(echo "$PG_DUMP_VER" | sed -n 's/.*(PostgreSQL) \([0-9][0-9]*\).*/\1/p' | head -n 1)"
+          PG_RESTORE_MAJOR="$(echo "$PG_RESTORE_VER" | sed -n 's/.*(PostgreSQL) \([0-9][0-9]*\).*/\1/p' | head -n 1)"
+          SERVER_VER="$(psql "postgresql://forgecore:forgecore_dev_password@localhost:5432/postgres" -v ON_ERROR_STOP=1 -tAc "SHOW server_version;")"
+          SERVER_MAJOR="$(psql "postgresql://forgecore:forgecore_dev_password@localhost:5432/postgres" -v ON_ERROR_STOP=1 -tAc "SELECT (current_setting('server_version_num')::int / 10000);")"
+          echo "PostgreSQL versions: server=${SERVER_VER} (major=${SERVER_MAJOR}), pg_dump=${PG_DUMP_VER}, pg_restore=${PG_RESTORE_VER}, psql=${PSQL_VER}"
+          [ "$PG_DUMP_MAJOR" = "$TARGET_PG_MAJOR" ]
+          [ "$PG_RESTORE_MAJOR" = "$TARGET_PG_MAJOR" ]
+          [ "$SERVER_MAJOR" = "$TARGET_PG_MAJOR" ]
           psql "postgresql://forgecore:forgecore_dev_password@localhost:5432/postgres" -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS forgecore_migrate_test;"
           psql "postgresql://forgecore:forgecore_dev_password@localhost:5432/postgres" -v ON_ERROR_STOP=1 -c "CREATE DATABASE forgecore_migrate_test;"
           MIGRATE_DB_URL="postgresql://forgecore:forgecore_dev_password@localhost:5432/forgecore_migrate_test"
@@ -98,11 +108,17 @@ jobs:
           psql "postgresql://forgecore:forgecore_dev_password@localhost:5432/postgres" -v ON_ERROR_STOP=1 -c "CREATE DATABASE forgecore_restore_test;"
           RESTORE_URL="postgresql://forgecore:forgecore_dev_password@localhost:5432/forgecore_restore_test"
           bash scripts/db-restore.sh "$BACKUP_FILE" "$RESTORE_URL"
+          SCHEMA_EXISTS="$(psql "$RESTORE_URL" -v ON_ERROR_STOP=1 -tAc "SELECT count(*) FROM information_schema.schemata WHERE schema_name = 'auth';")"
+          TABLE_COUNT="$(psql "$RESTORE_URL" -v ON_ERROR_STOP=1 -tAc "SELECT count(*) FROM pg_tables WHERE schemaname = 'public';")"
+          INDEX_COUNT="$(psql "$RESTORE_URL" -v ON_ERROR_STOP=1 -tAc "SELECT count(*) FROM pg_indexes WHERE schemaname = 'public';")"
+          FUNC_COUNT="$(psql "$RESTORE_URL" -v ON_ERROR_STOP=1 -tAc "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname IN ('public', 'auth');")"
+          POLICY_COUNT="$(psql "$RESTORE_URL" -v ON_ERROR_STOP=1 -tAc "SELECT count(*) FROM pg_policies WHERE schemaname = 'public';")"
+          TRIGGER_COUNT="$(psql "$RESTORE_URL" -v ON_ERROR_STOP=1 -tAc "SELECT count(*) FROM information_schema.triggers WHERE trigger_schema = 'public';")"
           MIG_COUNT="$(psql "$RESTORE_URL" -v ON_ERROR_STOP=1 -tAc "SELECT count(*) FROM public.schema_migrations;")"
           PERM_COUNT="$(psql "$RESTORE_URL" -v ON_ERROR_STOP=1 -tAc "SELECT count(*) FROM public.permissions WHERE organization_id IS NULL;")"
           ORG_COUNT="$(psql "$RESTORE_URL" -v ON_ERROR_STOP=1 -tAc "SELECT count(*) FROM public.organizations;")"
-          echo "Restored counts (clean DB): migrations=$MIG_COUNT permissions=$PERM_COUNT orgs=$ORG_COUNT"
-          [ "$MIG_COUNT" -ge 16 ] && [ "$PERM_COUNT" -ge 23 ] && [ "$ORG_COUNT" -ge 2 ]
+          echo "Restored DB verification: auth_schema=$SCHEMA_EXISTS tables=$TABLE_COUNT indexes=$INDEX_COUNT functions=$FUNC_COUNT policies=$POLICY_COUNT triggers=$TRIGGER_COUNT migrations=$MIG_COUNT permissions=$PERM_COUNT orgs=$ORG_COUNT"
+          [ "$SCHEMA_EXISTS" -eq 1 ] && [ "$TABLE_COUNT" -ge 18 ] && [ "$INDEX_COUNT" -ge 20 ] && [ "$FUNC_COUNT" -ge 10 ] && [ "$POLICY_COUNT" -ge 4 ] && [ "$TRIGGER_COUNT" -ge 1 ] && [ "$MIG_COUNT" -ge 16 ] && [ "$PERM_COUNT" -ge 23 ] && [ "$ORG_COUNT" -ge 2 ]
           bash scripts/db-restore.sh "$BACKUP_FILE" "$RESTORE_URL"
           ORG_COUNT_AFTER_OVERWRITE="$(psql "$RESTORE_URL" -v ON_ERROR_STOP=1 -tAc "SELECT count(*) FROM public.organizations;")"
           [ "$ORG_COUNT_AFTER_OVERWRITE" -eq "$ORG_COUNT" ]
