@@ -113,12 +113,13 @@ jobs:
           INDEX_COUNT="$(psql "$RESTORE_URL" -v ON_ERROR_STOP=1 -tAc "SELECT count(*) FROM pg_indexes WHERE schemaname = 'public';")"
           FUNC_COUNT="$(psql "$RESTORE_URL" -v ON_ERROR_STOP=1 -tAc "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname IN ('public', 'auth');")"
           POLICY_COUNT="$(psql "$RESTORE_URL" -v ON_ERROR_STOP=1 -tAc "SELECT count(*) FROM pg_policies WHERE schemaname = 'public';")"
+          CONSTRAINT_COUNT="$(psql "$RESTORE_URL" -v ON_ERROR_STOP=1 -tAc "SELECT count(*) FROM pg_constraint c JOIN pg_namespace n ON n.oid = c.connamespace WHERE n.nspname = 'public';")"
           TRIGGER_COUNT="$(psql "$RESTORE_URL" -v ON_ERROR_STOP=1 -tAc "SELECT count(*) FROM information_schema.triggers WHERE trigger_schema = 'public';")"
           MIG_COUNT="$(psql "$RESTORE_URL" -v ON_ERROR_STOP=1 -tAc "SELECT count(*) FROM public.schema_migrations;")"
           PERM_COUNT="$(psql "$RESTORE_URL" -v ON_ERROR_STOP=1 -tAc "SELECT count(*) FROM public.permissions WHERE organization_id IS NULL;")"
           ORG_COUNT="$(psql "$RESTORE_URL" -v ON_ERROR_STOP=1 -tAc "SELECT count(*) FROM public.organizations;")"
-          echo "Restored DB verification: auth_schema=$SCHEMA_EXISTS tables=$TABLE_COUNT indexes=$INDEX_COUNT functions=$FUNC_COUNT policies=$POLICY_COUNT triggers=$TRIGGER_COUNT migrations=$MIG_COUNT permissions=$PERM_COUNT orgs=$ORG_COUNT"
-          [ "$SCHEMA_EXISTS" -eq 1 ] && [ "$TABLE_COUNT" -ge 18 ] && [ "$INDEX_COUNT" -ge 20 ] && [ "$FUNC_COUNT" -ge 10 ] && [ "$POLICY_COUNT" -ge 4 ] && [ "$TRIGGER_COUNT" -ge 1 ] && [ "$MIG_COUNT" -ge 16 ] && [ "$PERM_COUNT" -ge 23 ] && [ "$ORG_COUNT" -ge 2 ]
+          echo "Restored DB verification: auth_schema=$SCHEMA_EXISTS tables=$TABLE_COUNT indexes=$INDEX_COUNT functions=$FUNC_COUNT policies=$POLICY_COUNT constraints=$CONSTRAINT_COUNT triggers=$TRIGGER_COUNT migrations=$MIG_COUNT permissions=$PERM_COUNT orgs=$ORG_COUNT"
+          [ "$SCHEMA_EXISTS" -eq 1 ] && [ "$TABLE_COUNT" -ge 18 ] && [ "$INDEX_COUNT" -ge 20 ] && [ "$FUNC_COUNT" -ge 10 ] && [ "$POLICY_COUNT" -ge 4 ] && [ "$CONSTRAINT_COUNT" -ge 20 ] && [ "$TRIGGER_COUNT" -ge 1 ] && [ "$MIG_COUNT" -ge 16 ] && [ "$PERM_COUNT" -ge 23 ] && [ "$ORG_COUNT" -ge 2 ]
           bash scripts/db-restore.sh "$BACKUP_FILE" "$RESTORE_URL"
           ORG_COUNT_AFTER_OVERWRITE="$(psql "$RESTORE_URL" -v ON_ERROR_STOP=1 -tAc "SELECT count(*) FROM public.organizations;")"
           [ "$ORG_COUNT_AFTER_OVERWRITE" -eq "$ORG_COUNT" ]
