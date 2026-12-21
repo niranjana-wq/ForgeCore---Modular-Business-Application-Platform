@@ -207,11 +207,17 @@ test('Priority 1: Migration SQL contracts (001-005 + down) and runtime config/lo
   }
 
   // Regression: SUPABASE_URL strips outer quotes and fails cleanly on invalid/non-HTTP values without leaking secrets
+  const prevProjectUrl = process.env.SUPABASE_PROJECT_URL;
+  const prevDevAnon = process.env.SUPABASE_DEV_ANON_KEY;
+  const prevDevSvc = process.env.SUPABASE_DEV_SERVICE_ROLE_KEY;
   const prevUrl = process.env.SUPABASE_URL;
   const prevAnon = process.env.SUPABASE_ANON_KEY;
   const prevSvc = process.env.SUPABASE_SERVICE_ROLE_KEY;
   try {
     setSupabaseAdminForTest(null);
+    delete process.env.SUPABASE_PROJECT_URL;
+    delete process.env.SUPABASE_DEV_ANON_KEY;
+    delete process.env.SUPABASE_DEV_SERVICE_ROLE_KEY;
     process.env.SUPABASE_URL = '"https://quoted-project.supabase.co/"';
     process.env.SUPABASE_ANON_KEY = '"anon-key-placeholder"';
     process.env.SUPABASE_SERVICE_ROLE_KEY = '"svc-key-placeholder"';
@@ -226,7 +232,21 @@ test('Priority 1: Migration SQL contracts (001-005 + down) and runtime config/lo
     assert.match(errMsg, /SUPABASE_URL is invalid \(looks like a PostgreSQL database URI/i);
     assert.doesNotMatch(errMsg, /supersecretpw/);
     assert.throws(() => getSupabaseAdmin(), /SUPABASE_URL is invalid/i);
+
+    process.env.SUPABASE_PROJECT_URL = '"https://override-project.supabase.co/"';
+    process.env.SUPABASE_DEV_ANON_KEY = '"dev-anon-placeholder"';
+    process.env.SUPABASE_DEV_SERVICE_ROLE_KEY = '"dev-svc-placeholder"';
+    assert.equal(getSupabaseUrlValidationError(), null);
+    assert.equal(isSupabaseServerConfigured(), true);
+    assert.equal(getPublicSupabaseConfig().supabaseUrl, 'https://override-project.supabase.co');
+    assert.equal(getPublicSupabaseConfig().supabaseAnonKey, 'dev-anon-placeholder');
   } finally {
+    if (prevProjectUrl === undefined) delete process.env.SUPABASE_PROJECT_URL;
+    else process.env.SUPABASE_PROJECT_URL = prevProjectUrl;
+    if (prevDevAnon === undefined) delete process.env.SUPABASE_DEV_ANON_KEY;
+    else process.env.SUPABASE_DEV_ANON_KEY = prevDevAnon;
+    if (prevDevSvc === undefined) delete process.env.SUPABASE_DEV_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_DEV_SERVICE_ROLE_KEY = prevDevSvc;
     if (prevUrl === undefined) delete process.env.SUPABASE_URL;
     else process.env.SUPABASE_URL = prevUrl;
     if (prevAnon === undefined) delete process.env.SUPABASE_ANON_KEY;

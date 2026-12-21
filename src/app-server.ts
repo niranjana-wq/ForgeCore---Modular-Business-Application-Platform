@@ -28,7 +28,7 @@ export function createApiApp() {
   app.set('trust proxy', 1);
 
   const supabaseOrigin = (() => {
-    const raw = (config.SUPABASE_URL || config.VITE_SUPABASE_URL || '').trim();
+    const raw = (config.SUPABASE_PROJECT_URL || config.SUPABASE_URL || config.VITE_SUPABASE_URL || '').trim();
     if (!raw) return null;
     try {
       return new URL(raw).origin;
