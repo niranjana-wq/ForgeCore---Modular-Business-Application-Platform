@@ -20,7 +20,13 @@ import {
   sweepPendingOutbox,
 } from '../src/core/outbox.ts';
 import { scrubMetadata, verifyWebhookSignature } from '../src/core/security.ts';
-import { setSupabaseAdminForTest } from '../src/lib/supabase-admin.ts';
+import {
+  getPublicSupabaseConfig,
+  getSupabaseAdmin,
+  getSupabaseUrlValidationError,
+  isSupabaseServerConfigured,
+  setSupabaseAdminForTest,
+} from '../src/lib/supabase-admin.ts';
 import { InMemorySupabase } from './helpers/mock-supabase.ts';
 
 async function startTestServer(app: express.Express) {
@@ -198,6 +204,35 @@ test('Priority 1: Migration SQL contracts (001-005 + down) and runtime config/lo
     const scriptText = fs.readFileSync(path.resolve(process.cwd(), psScript), 'utf8');
     assert.match(scriptText, /server_version_num/);
     assert.match(scriptText, /\$clientMajor -gt \$serverMajor/);
+  }
+
+  // Regression: SUPABASE_URL strips outer quotes and fails cleanly on invalid/non-HTTP values without leaking secrets
+  const prevUrl = process.env.SUPABASE_URL;
+  const prevAnon = process.env.SUPABASE_ANON_KEY;
+  const prevSvc = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  try {
+    setSupabaseAdminForTest(null);
+    process.env.SUPABASE_URL = '"https://quoted-project.supabase.co/"';
+    process.env.SUPABASE_ANON_KEY = '"anon-key-placeholder"';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = '"svc-key-placeholder"';
+    assert.equal(getSupabaseUrlValidationError(), null);
+    assert.equal(isSupabaseServerConfigured(), true);
+    assert.equal(getPublicSupabaseConfig().supabaseUrl, 'https://quoted-project.supabase.co');
+
+    process.env.SUPABASE_URL = 'postgresql://postgres:supersecretpw@db.example.supabase.co:5432/postgres';
+    assert.equal(isSupabaseServerConfigured(), false);
+    assert.equal(getPublicSupabaseConfig().configured, false);
+    const errMsg = getSupabaseUrlValidationError() ?? '';
+    assert.match(errMsg, /SUPABASE_URL is invalid \(looks like a PostgreSQL database URI/i);
+    assert.doesNotMatch(errMsg, /supersecretpw/);
+    assert.throws(() => getSupabaseAdmin(), /SUPABASE_URL is invalid/i);
+  } finally {
+    if (prevUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = prevUrl;
+    if (prevAnon === undefined) delete process.env.SUPABASE_ANON_KEY;
+    else process.env.SUPABASE_ANON_KEY = prevAnon;
+    if (prevSvc === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = prevSvc;
   }
 
   const origLog = console.log;

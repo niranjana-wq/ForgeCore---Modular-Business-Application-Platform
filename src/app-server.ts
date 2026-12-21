@@ -17,6 +17,7 @@ import {
   getPublicSupabaseConfig,
   getServiceKeyRoleWarning,
   getSupabaseAdmin,
+  getSupabaseUrlValidationError,
 } from './lib/supabase-admin.ts';
 
 export function createApiApp() {
@@ -285,12 +286,13 @@ export function createApiApp() {
 
   app.get('/api/v1/health/ready', async (req: AuthRequest, res) => {
     const cfg = getPublicSupabaseConfig();
+    const urlError = getSupabaseUrlValidationError();
     const keyWarning = getServiceKeyRoleWarning();
-    if (!cfg.configured || keyWarning) {
+    if (!cfg.configured || urlError || keyWarning) {
       res.status(503).json({
         error: {
           code: 'SERVICE_UNAVAILABLE',
-          message: keyWarning ?? 'Backend identity/database configuration incomplete.',
+          message: urlError ?? keyWarning ?? 'Backend identity/database configuration incomplete.',
           correlation_id: req.correlationId ?? 'api',
         },
       });

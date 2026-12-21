@@ -1,6 +1,10 @@
 import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
-import { getSupabaseAdmin, isSupabaseServerConfigured } from '../lib/supabase-admin.ts';
+import {
+  getSupabaseAdmin,
+  getSupabaseUrlValidationError,
+  isSupabaseServerConfigured,
+} from '../lib/supabase-admin.ts';
 import { createTraceContext, runWithTraceContext } from '../core/telemetry.ts';
 
 export interface AuthenticatedUser {
@@ -104,13 +108,12 @@ export const requireAuth = async (
   next: NextFunction,
 ): Promise<void> => {
   if (!isSupabaseServerConfigured()) {
-    sendApiError(
-      res,
-      503,
-      'SUPABASE_NOT_CONFIGURED',
-      'Supabase environment variables (SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY) are not configured yet.',
-      req.correlationId,
-    );
+    const urlErr = getSupabaseUrlValidationError();
+    const message =
+      urlErr && !urlErr.includes('missing')
+        ? urlErr
+        : 'Supabase environment variables (SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY) are not configured yet.';
+    sendApiError(res, 503, 'SUPABASE_NOT_CONFIGURED', message, req.correlationId);
     return;
   }
 
@@ -246,6 +249,11 @@ export const requireAuth = async (
     };
     next();
   } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (/Invalid supabaseUrl|SUPABASE_URL|not configured/i.test(msg)) {
+      sendApiError(res, 503, 'SUPABASE_NOT_CONFIGURED', msg, req.correlationId);
+      return;
+    }
     console.error('Error verifying authentication credential:', error);
     sendApiError(res, 401, 'INVALID_TOKEN', 'Unable to verify authentication session.', req.correlationId);
   }

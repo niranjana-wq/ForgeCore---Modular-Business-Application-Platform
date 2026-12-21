@@ -15,14 +15,47 @@ function decodeJwtRole(token: string): string | null {
   }
 }
 
+function stripOuterQuotes(value: string | undefined): string {
+  return (value || '').trim().replace(/^["']|["']$/g, '').trim();
+}
+
+function normalizeHttpUrl(raw: string | undefined): string {
+  const cleaned = stripOuterQuotes(raw).replace(/\/+$/, '');
+  if (!cleaned) return '';
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return cleaned;
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+export function getSupabaseUrlValidationError(): string | null {
+  if (cachedAdminClient) return null;
+  const primary = stripOuterQuotes(process.env.SUPABASE_URL);
+  const fallback = stripOuterQuotes(process.env.VITE_SUPABASE_URL);
+  const sourceKey = primary ? 'SUPABASE_URL' : fallback ? 'VITE_SUPABASE_URL' : null;
+  const raw = primary || fallback;
+  if (!sourceKey || !raw) return 'SUPABASE_URL is missing.';
+  if (!normalizeHttpUrl(raw)) {
+    let hint = 'not a valid http:// or https:// URL';
+    if (/^postgres(ql)?:\/\//i.test(raw)) hint = 'looks like a PostgreSQL database URI instead of the HTTPS Project URL';
+    else if (/\s/.test(raw)) hint = 'contains spaces or line breaks';
+    else if (!/^https?:\/\//i.test(raw)) hint = 'missing https:// prefix (or contains an API key / placeholder instead of the Project URL)';
+    return `${sourceKey} is invalid (${hint}). Set it to https://<project-ref>.supabase.co from Supabase Project Settings → API.`;
+  }
+  return null;
+}
+
 export function getPublicSupabaseConfig() {
-  const supabaseUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
-  const supabaseAnonKey = (
-    process.env.SUPABASE_ANON_KEY ||
-    process.env.VITE_SUPABASE_ANON_KEY ||
-    ''
-  ).trim();
-  const hasServiceKey = Boolean((process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim());
+  const supabaseUrl = normalizeHttpUrl(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL);
+  const supabaseAnonKey = stripOuterQuotes(
+    process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY,
+  );
+  const hasServiceKey = Boolean(stripOuterQuotes(process.env.SUPABASE_SERVICE_ROLE_KEY));
 
   return {
     configured: Boolean(supabaseUrl && supabaseAnonKey && hasServiceKey),
@@ -33,8 +66,8 @@ export function getPublicSupabaseConfig() {
 
 export function isSupabaseServerConfigured(): boolean {
   if (cachedAdminClient) return true;
-  const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
-  const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  const url = normalizeHttpUrl(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL);
+  const serviceKey = stripOuterQuotes(process.env.SUPABASE_SERVICE_ROLE_KEY);
   return Boolean(url && serviceKey);
 }
 
@@ -44,7 +77,7 @@ export function setSupabaseAdminForTest(client: SupabaseClient | null): void {
 
 export function getServiceKeyRoleWarning(): string | null {
   if (cachedAdminClient) return null;
-  const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  const serviceKey = stripOuterQuotes(process.env.SUPABASE_SERVICE_ROLE_KEY);
   if (!serviceKey) return 'SUPABASE_SERVICE_ROLE_KEY is missing.';
   const role = decodeJwtRole(serviceKey);
   if (role && role !== 'service_role') {
@@ -56,10 +89,14 @@ export function getServiceKeyRoleWarning(): string | null {
 export function getSupabaseAdmin(): SupabaseClient {
   if (cachedAdminClient) return cachedAdminClient;
 
-  const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
-  const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  const urlErr = getSupabaseUrlValidationError();
+  const url = normalizeHttpUrl(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL);
+  const serviceKey = stripOuterQuotes(process.env.SUPABASE_SERVICE_ROLE_KEY);
 
-  if (!url || !serviceKey) {
+  if (urlErr || !url) {
+    throw new Error(urlErr ?? 'SUPABASE_URL is not configured.');
+  }
+  if (!serviceKey) {
     throw new Error(
       'Supabase server credentials (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY) are not configured.',
     );

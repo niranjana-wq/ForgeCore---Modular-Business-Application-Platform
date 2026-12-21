@@ -10,6 +10,17 @@ let cachedClient: SupabaseClient | null = null;
 let cachedConfig: SupabaseAuthConfig | null = null;
 let initPromise: Promise<{ client: SupabaseClient | null; configured: boolean }> | null = null;
 
+function normalizeSupabaseUrl(raw: string | undefined): string {
+  const cleaned = (raw || '').trim().replace(/^["']|["']$/g, '').trim().replace(/\/+$/, '');
+  if (!cleaned) return '';
+  try {
+    const parsed = new URL(cleaned);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? cleaned : '';
+  } catch {
+    return '';
+  }
+}
+
 export async function initSupabaseClient(forceRefresh = false): Promise<{
   client: SupabaseClient | null;
   configured: boolean;
@@ -20,8 +31,8 @@ export async function initSupabaseClient(forceRefresh = false): Promise<{
   if (initPromise) return initPromise;
 
   initPromise = (async () => {
-    const envUrl = (import.meta.env.VITE_SUPABASE_URL ?? '').trim();
-    const envAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY ?? '').trim();
+    const envUrl = normalizeSupabaseUrl(import.meta.env.VITE_SUPABASE_URL);
+    const envAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY ?? '').trim().replace(/^["']|["']$/g, '').trim();
 
     let supabaseUrl = envUrl;
     let supabaseAnonKey = envAnonKey;
@@ -36,8 +47,10 @@ export async function initSupabaseClient(forceRefresh = false): Promise<{
         const text = await res.text();
         try {
           const data = JSON.parse(text) as Partial<SupabaseAuthConfig>;
-          if (!supabaseUrl && data.supabaseUrl) supabaseUrl = data.supabaseUrl;
-          if (!supabaseAnonKey && data.supabaseAnonKey) supabaseAnonKey = data.supabaseAnonKey;
+          if (!supabaseUrl && data.supabaseUrl) supabaseUrl = normalizeSupabaseUrl(data.supabaseUrl);
+          if (!supabaseAnonKey && data.supabaseAnonKey) {
+            supabaseAnonKey = data.supabaseAnonKey.trim().replace(/^["']|["']$/g, '').trim();
+          }
           configured = Boolean(data.configured && supabaseUrl && supabaseAnonKey);
         } catch {
           // Ignore non-JSON response while dev server is booting
