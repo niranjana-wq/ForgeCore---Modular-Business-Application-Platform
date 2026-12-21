@@ -13,7 +13,7 @@ async function seed() {
   try {
     await client.query('begin');
 
-    // Seed core + LeadFlow + HRFlow permissions from single source of truth
+    // Seed core + LeadFlow + HRFlow + ArtCraft permissions from single source of truth
     for (const perm of CORE_PERMISSIONS) {
       await client.query(
         `insert into public.permissions (key, scope, description, organization_id)

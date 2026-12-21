@@ -37,7 +37,7 @@ test('Live PostgreSQL: migrations up/down, RLS cross-tenant isolation, and audit
       .filter((f) => f.endsWith('.sql') && !f.endsWith('.down.sql'))
       .sort();
 
-    // Apply all up migrations (001 through 016)
+    // Apply all up migrations (001 through 017)
     for (const file of upFiles) {
       const sql = await fs.readFile(path.join(migrationsDir, file), 'utf8');
       await client.query(sql);
@@ -661,6 +661,75 @@ test('Live PostgreSQL: migrations up/down, RLS cross-tenant isolation, and audit
     assert.equal(byRole.get('operator')?.has('artcraft.publish') ?? false, false);
     assert.equal(byRole.get('viewer')?.size ?? 0, 0);
 
+    // Regression: forward migration 017 upgrades legacy DBs that recorded an older weaker 004 policy
+    await client.query(`
+      drop policy if exists org_memberships_tenant_select on public.organization_memberships;
+      create policy org_memberships_tenant_select on public.organization_memberships
+        for select to authenticated
+        using (public.has_tenant_access(organization_id));
+    `);
+    await client.query('begin');
+    await client.query('set local role authenticated');
+    await client.query(`select set_config('request.jwt.claim.sub', $1, true)`, [multiUid]);
+    const legacyVisibleOther = await client.query<{ id: number }>(
+      'select id from public.organization_memberships where user_id = $1',
+      [viewerUserId],
+    );
+    assert.equal(
+      legacyVisibleOther.rows.length > 0,
+      true,
+      'Simulated legacy 004 policy should expose peer membership before migration 017 is applied',
+    );
+    await client.query('commit');
+
+    const m017Sql = await fs.readFile(
+      path.join(migrationsDir, '017_tighten_org_memberships_rls_forward.sql'),
+      'utf8',
+    );
+    // Apply twice to verify idempotency
+    await client.query(m017Sql);
+    await client.query(m017Sql);
+
+    await client.query('begin');
+    await client.query('set local role authenticated');
+    await client.query(`select set_config('request.jwt.claim.sub', $1, true)`, [multiUid]);
+    const post017VisibleOther = await client.query<{ id: number }>(
+      'select id from public.organization_memberships where user_id = $1',
+      [viewerUserId],
+    );
+    assert.equal(
+      post017VisibleOther.rows.length,
+      0,
+      'Forward migration 017 must block cross-user membership reads even on legacy DBs',
+    );
+    const post017Own = await client.query<{ organization_id: number }>(
+      'select organization_id from public.organization_memberships order by organization_id asc',
+    );
+    assert.deepEqual(
+      post017Own.rows.map((r) => Number(r.organization_id)),
+      [orgA, orgB].sort((a, b) => a - b),
+      'Forward migration 017 must preserve access to caller own memberships',
+    );
+    await client.query('commit');
+
+    // Rolling back 017 alone must not weaken org_memberships_tenant_select
+    const m017DownSql = await fs.readFile(
+      path.join(migrationsDir, '017_tighten_org_memberships_rls_forward.down.sql'),
+      'utf8',
+    );
+    await client.query(m017DownSql);
+    const policyAfter017Down = await client.query<{ qual: string }>(
+      `select qual from pg_policies
+        where schemaname = 'public'
+          and tablename = 'organization_memberships'
+          and policyname = 'org_memberships_tenant_select'`,
+    );
+    assert.match(
+      policyAfter017Down.rows[0]?.qual ?? '',
+      /auth\.uid\(\)/i,
+      '017.down.sql must intentionally keep auth.uid() scoping in place',
+    );
+
     // Test Phase-2 selective down migrations (016 -> 012), verify schema removal, and re-apply 012..016
     const phase2UpFiles = upFiles.filter((f) => /^(012|013|014|015|016)_/.test(f));
     const phase2DownFiles = phase2UpFiles
@@ -683,7 +752,7 @@ test('Live PostgreSQL: migrations up/down, RLS cross-tenant isolation, and audit
       await client.query(sql);
     }
 
-    // Test all down migrations in reverse order (016 -> 001), then re-apply all up migrations (001 -> 016)
+    // Test all down migrations in reverse order (017 -> 001), then re-apply all up migrations (001 -> 017)
     const downFiles = upFiles
       .slice()
       .reverse()

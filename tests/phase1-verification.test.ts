@@ -84,6 +84,8 @@ test('Priority 1: Migration SQL contracts (001-005 + down) and runtime config/lo
     '010_constraints_indexes_cleanup.down.sql',
     '011_drop_unused_module_installations_and_sms.sql',
     '011_drop_unused_module_installations_and_sms.down.sql',
+    '017_tighten_org_memberships_rls_forward.sql',
+    '017_tighten_org_memberships_rls_forward.down.sql',
   ];
   for (const file of expectedFiles) {
     const full = path.join(migDir, file);
@@ -96,6 +98,22 @@ test('Priority 1: Migration SQL contracts (001-005 + down) and runtime config/lo
   assert.match(m004, /org_memberships_tenant_select[\s\S]*auth\.uid\(\)::text/i);
   assert.match(m004, /trg_audit_logs_immutable/i);
   assert.match(m004, /revoked_sessions enable row level security/i);
+
+  const m017 = fs.readFileSync(
+    path.join(migDir, '017_tighten_org_memberships_rls_forward.sql'),
+    'utf8',
+  );
+  assert.match(m017, /drop policy if exists org_memberships_tenant_select on public\.organization_memberships/i);
+  assert.match(m017, /org_memberships_tenant_select[\s\S]*has_tenant_access\(organization_id\)[\s\S]*auth\.uid\(\)::text/i);
+  const m017Down = fs.readFileSync(
+    path.join(migDir, '017_tighten_org_memberships_rls_forward.down.sql'),
+    'utf8',
+  );
+  assert.doesNotMatch(m017Down, /drop policy|create policy/i);
+
+  const ciYml = fs.readFileSync(path.resolve(process.cwd(), '.github/workflows/ci.yml'), 'utf8');
+  assert.match(ciYml, /MIG_COUNT"\s+-ge\s+17/);
+  assert.match(ciYml, /org_memberships_tenant_select/);
 
   const m005 = fs.readFileSync(path.join(migDir, '005_revoked_sessions_rls_hardening.sql'), 'utf8');
   assert.match(m005, /revoked_sessions enable row level security/i);
@@ -2294,6 +2312,10 @@ test('Task 8: Migration 010 constraints/indexes, docker-init-db schema_migration
   assert.match(ciYml, /actions\/setup-node@v5/);
   assert.match(ciYml, /PG_MAJOR:\s*'16'/);
   assert.match(ciYml, /\/usr\/lib\/postgresql\/\$\{TARGET_PG_MAJOR\}\/bin/);
+  assert.doesNotMatch(ciYml, /docker\/setup-buildx-action@v3/);
+  assert.doesNotMatch(ciYml, /docker\/build-push-action@v6/);
+  assert.match(ciYml, /docker\/setup-buildx-action@v4/);
+  assert.match(ciYml, /docker\/build-push-action@v7/);
 
   const db = new InMemorySupabase();
   setSupabaseAdminForTest(db.asSupabaseClient());
