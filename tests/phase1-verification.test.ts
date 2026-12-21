@@ -210,6 +210,7 @@ test('Priority 1: Migration SQL contracts (001-005 + down) and runtime config/lo
   const prevProjectUrl = process.env.SUPABASE_PROJECT_URL;
   const prevDevAnon = process.env.SUPABASE_DEV_ANON_KEY;
   const prevDevSvc = process.env.SUPABASE_DEV_SERVICE_ROLE_KEY;
+  const prevShortSvc = process.env.DEV_SVC_KEY;
   const prevUrl = process.env.SUPABASE_URL;
   const prevAnon = process.env.SUPABASE_ANON_KEY;
   const prevSvc = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -218,6 +219,7 @@ test('Priority 1: Migration SQL contracts (001-005 + down) and runtime config/lo
     delete process.env.SUPABASE_PROJECT_URL;
     delete process.env.SUPABASE_DEV_ANON_KEY;
     delete process.env.SUPABASE_DEV_SERVICE_ROLE_KEY;
+    delete process.env.DEV_SVC_KEY;
     process.env.SUPABASE_URL = '"https://quoted-project.supabase.co/"';
     process.env.SUPABASE_ANON_KEY = '"anon-key-placeholder"';
     process.env.SUPABASE_SERVICE_ROLE_KEY = '"svc-key-placeholder"';
@@ -236,6 +238,7 @@ test('Priority 1: Migration SQL contracts (001-005 + down) and runtime config/lo
     process.env.SUPABASE_PROJECT_URL = '"https://override-project.supabase.co/"';
     process.env.SUPABASE_DEV_ANON_KEY = '"dev-anon-placeholder"';
     process.env.SUPABASE_DEV_SERVICE_ROLE_KEY = '"dev-svc-placeholder"';
+    process.env.DEV_SVC_KEY = '"short-dev-svc-placeholder"';
     assert.equal(getSupabaseUrlValidationError(), null);
     assert.equal(isSupabaseServerConfigured(), true);
     assert.equal(getPublicSupabaseConfig().supabaseUrl, 'https://override-project.supabase.co');
@@ -247,6 +250,8 @@ test('Priority 1: Migration SQL contracts (001-005 + down) and runtime config/lo
     else process.env.SUPABASE_DEV_ANON_KEY = prevDevAnon;
     if (prevDevSvc === undefined) delete process.env.SUPABASE_DEV_SERVICE_ROLE_KEY;
     else process.env.SUPABASE_DEV_SERVICE_ROLE_KEY = prevDevSvc;
+    if (prevShortSvc === undefined) delete process.env.DEV_SVC_KEY;
+    else process.env.DEV_SVC_KEY = prevShortSvc;
     if (prevUrl === undefined) delete process.env.SUPABASE_URL;
     else process.env.SUPABASE_URL = prevUrl;
     if (prevAnon === undefined) delete process.env.SUPABASE_ANON_KEY;

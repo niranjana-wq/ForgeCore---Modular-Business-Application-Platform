@@ -14,6 +14,7 @@ const EnvSchema = z.object({
   SUPABASE_PROJECT_URL: z.string().default(''),
   SUPABASE_DEV_ANON_KEY: z.string().default(''),
   SUPABASE_DEV_SERVICE_ROLE_KEY: z.string().default(''),
+  DEV_SVC_KEY: z.string().default(''),
   SUPABASE_ANON_KEY: z.string().default(''),
   SUPABASE_SERVICE_ROLE_KEY: z.string().default(''),
   VITE_SUPABASE_URL: z.string().default(''),

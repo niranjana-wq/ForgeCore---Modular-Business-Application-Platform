@@ -69,6 +69,8 @@ function resolveSupabaseAnonKeySource(): { sourceKey: string | null; raw: string
 }
 
 function resolveSupabaseServiceKeySource(): { sourceKey: string | null; raw: string } {
+  const shortOverride = stripOuterQuotes(process.env.DEV_SVC_KEY);
+  if (shortOverride) return { sourceKey: 'DEV_SVC_KEY', raw: shortOverride };
   const devOverride = stripOuterQuotes(process.env.SUPABASE_DEV_SERVICE_ROLE_KEY);
   if (devOverride) return { sourceKey: 'SUPABASE_DEV_SERVICE_ROLE_KEY', raw: devOverride };
   const primary = stripOuterQuotes(process.env.SUPABASE_SERVICE_ROLE_KEY);
