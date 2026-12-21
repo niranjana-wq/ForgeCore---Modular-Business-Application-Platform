@@ -147,6 +147,59 @@ test('Priority 1: Migration SQL contracts (001-005 + down) and runtime config/lo
   assert.equal(cfg.PORT, 3000);
   assert.deepEqual(cfg.corsOrigins, ['https://app.example.com', 'https://admin.example.com']);
 
+  // Regression: blank .env.example entries must not wipe unrelated valid production config
+  const blankResilientCfg = loadRuntimeConfig({
+    NODE_ENV: 'production',
+    SUPABASE_URL: 'https://live.example.supabase.co',
+    CORS_ALLOWED_ORIGINS: 'https://app.forgecore.example',
+    FORGECORE_WEBHOOK_SECRET: 'whsec_test_value_12345678901234567890',
+    WORKER_MODE: '',
+    RATE_LIMIT_STORE: '   ',
+    PORT: '',
+    WORKER_LEASE_SECONDS: '',
+  });
+  assert.equal(blankResilientCfg.NODE_ENV, 'production');
+  assert.equal(blankResilientCfg.isProductionLike, true);
+  assert.equal(blankResilientCfg.SUPABASE_URL, 'https://live.example.supabase.co');
+  assert.deepEqual(blankResilientCfg.corsOrigins, ['https://app.forgecore.example']);
+  assert.equal(blankResilientCfg.WORKER_MODE, 'cloud');
+  assert.equal(blankResilientCfg.RATE_LIMIT_STORE, 'auto');
+  assert.equal(blankResilientCfg.PORT, 3000);
+  assert.equal(blankResilientCfg.WORKER_LEASE_SECONDS, 30);
+
+  // Regression: a single invalid env var only resets that key and never logs values
+  const origWarn = console.warn;
+  const warned: string[] = [];
+  console.warn = (msg?: unknown) => {
+    warned.push(String(msg ?? ''));
+  };
+  try {
+    const partialInvalidCfg = loadRuntimeConfig({
+      NODE_ENV: 'production',
+      SUPABASE_URL: 'https://live.example.supabase.co',
+      CORS_ALLOWED_ORIGINS: 'https://app.forgecore.example',
+      WORKER_MODE: 'invalid-mode-secret-marker',
+      WORKER_LEASE_SECONDS: '2',
+    });
+    assert.equal(partialInvalidCfg.NODE_ENV, 'production');
+    assert.equal(partialInvalidCfg.isProductionLike, true);
+    assert.equal(partialInvalidCfg.SUPABASE_URL, 'https://live.example.supabase.co');
+    assert.equal(partialInvalidCfg.WORKER_MODE, 'cloud');
+    assert.equal(partialInvalidCfg.WORKER_LEASE_SECONDS, 30);
+    assert.equal(warned.length, 1);
+    assert.match(warned[0], /WORKER_MODE/);
+    assert.match(warned[0], /WORKER_LEASE_SECONDS/);
+    assert.doesNotMatch(warned[0], /invalid-mode-secret-marker/);
+  } finally {
+    console.warn = origWarn;
+  }
+
+  for (const psScript of ['scripts/db-backup.ps1', 'scripts/db-restore.ps1']) {
+    const scriptText = fs.readFileSync(path.resolve(process.cwd(), psScript), 'utf8');
+    assert.match(scriptText, /server_version_num/);
+    assert.match(scriptText, /\$clientMajor -gt \$serverMajor/);
+  }
+
   const origLog = console.log;
   const logged: string[] = [];
   console.log = (msg?: unknown) => {

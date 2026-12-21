@@ -18,12 +18,12 @@
 - **Forward RLS Hardening Migration (`017`)**: `017_tighten_org_memberships_rls_forward.sql` idempotently applies the `auth.uid()`-scoped `org_memberships_tenant_select` RLS policy to existing databases that previously recorded an older revision of `004`. Its rollback (`017_tighten_org_memberships_rls_forward.down.sql`) intentionally leaves the tightened policy in place.
 
 ## GitHub Actions CI Status
-Last passing run on `main`: **`50512420467`** (commit `2289eeab14bdb58815cfe186ab2ebfd3ccbd3592` — all 3 jobs green):
+Last passing run on `main`: **`50737462719`** (commit `f41341be`, `run_number: 24` — all 3 jobs green, **0 warning/error annotations**):
 - **`secret-and-dependency-scan`**: success (0 annotations).
-- **`validate-and-live-db`**: success (0 annotations; 65/65 tests including live PostgreSQL 16 `tests/db.live.test.ts`, `db:migrate`, `db:seed`, PG 16 backup/restore + overwrite restore, `test:ui`, Playwright Chromium E2E).
-- **`docker-smoke`**: success (had 1 Node.js 20 deprecation warning on `docker/setup-buildx-action@v3` and `docker/build-push-action@v6`).
+- **`validate-and-live-db`**: success (0 annotations; 65/65 tests including live PostgreSQL 16 `tests/db.live.test.ts` with `001`–`017` up/down and legacy `004` → `017` upgrade regression, `db:migrate`, `db:seed`, PG 16 backup/restore + overwrite restore asserting `MIG_COUNT >= 17` and `org_memberships_tenant_select` containing `auth.uid()`, `test:ui`, Playwright Chromium E2E).
+- **`docker-smoke`**: success (0 annotations; Node.js 24 actions `docker/setup-buildx-action@v4` and `docker/build-push-action@v7`).
 
-> **Pending CI Re-Run After Push**: Recent unpushed changes upgrade `docker/setup-buildx-action@v4` & `docker/build-push-action@v7`, add forward migration `017` + legacy-DB upgrade regression tests, update `ci.yml` restore assertions (`MIG_COUNT >= 17` and `org_memberships_tenant_select` contains `auth.uid()`), and refresh docs. Push to `main` to confirm the new workflow run passes cleanly with zero deprecation warnings.
+> **Pending Follow-Up Push**: Two post-audit hardening fixes (`src/core/config.ts` blank/invalid env resilience and `scripts/db-backup.ps1` / `scripts/db-restore.ps1` PG major version guards) plus regression tests were applied locally and should be pushed to `main` to keep CI synchronized.
 
 ## Mandatory Live External Infrastructure Checks (Required Before Production Sign-Off)
 

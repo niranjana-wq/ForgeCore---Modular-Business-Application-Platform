@@ -53,7 +53,37 @@ export type ForgeCoreConfig = z.infer<typeof EnvSchema> & {
 export function loadRuntimeConfig(
   env: Record<string, string | undefined> = process.env,
 ): ForgeCoreConfig {
-  const parsed = EnvSchema.safeParse(env);
+  const normalized: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(env)) {
+    normalized[key] = typeof value === 'string' && value.trim() === '' ? undefined : value;
+  }
+
+  let parsed = EnvSchema.safeParse(normalized);
+  if (!parsed.success) {
+    const invalidKeys = Array.from(
+      new Set(
+        parsed.error.issues
+          .map((issue) => String(issue.path[0] ?? ''))
+          .filter(Boolean),
+      ),
+    );
+    const sanitized: Record<string, string | undefined> = { ...normalized };
+    for (const key of invalidKeys) {
+      delete sanitized[key];
+    }
+    if (invalidKeys.length > 0) {
+      console.warn(
+        JSON.stringify({
+          timestamp: new Date().toISOString(),
+          level: 'warn',
+          service: 'forgecore-config',
+          message: 'Invalid environment variable values ignored; falling back to defaults for affected keys only.',
+          invalidKeys,
+        }),
+      );
+    }
+    parsed = EnvSchema.safeParse(sanitized);
+  }
   const data = parsed.success ? parsed.data : EnvSchema.parse({});
   const isProductionLike = data.NODE_ENV === 'staging' || data.NODE_ENV === 'production';
 

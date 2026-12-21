@@ -91,7 +91,7 @@ Set on **both** the Cloud Run Web/API service and the Worker service:
 
 ## 4. Optional Phase-2 Environment Variables
 
-Avoid leaving enum variables (`WORKER_MODE`, `RATE_LIMIT_STORE`) as empty strings in `.env`—either set an explicit value or omit/comment out the line.
+Blank values in `.env` safely fall back to schema defaults without wiping unrelated settings, and invalid individual keys log a warning (key names only) and reset only the affected key. Setting explicit values is still recommended for clarity.
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -224,7 +224,7 @@ To process jobs routed to `execution_target=local` for a specific paired device,
 
 ## 7. Backups, Restore & Rollback Procedures
 
-- **Matching PostgreSQL Client Version**: `scripts/db-backup.sh` and `scripts/db-restore.sh` detect the target server's major version (`server_version_num / 10000`), prefer `/usr/lib/postgresql/<major>/bin/{pg_dump,pg_restore}`, and fail fast if the client major version is newer than the server (preventing errors such as PostgreSQL 18 `SET transaction_timeout = 0;` failing on PostgreSQL 16). On Windows, ensure PostgreSQL 16 client tools are first on `PATH` when using `.ps1` scripts.
+- **Matching PostgreSQL Client Version**: `scripts/db-backup.sh`, `scripts/db-restore.sh`, `scripts/db-backup.ps1`, and `scripts/db-restore.ps1` detect the target server's major version (`server_version_num / 10000`) and fail fast if the client major version is newer than the server (preventing errors such as PostgreSQL 18 `SET transaction_timeout = 0;` failing on PostgreSQL 16). The Linux/macOS `.sh` scripts also automatically prefer `/usr/lib/postgresql/<major>/bin/{pg_dump,pg_restore}`.
 - **Scheduled Backups**: Schedule `scripts/db-backup.sh "$DATABASE_URL" /var/backups/forgecore` via cron / Cloud Scheduler + GCS upload (`pg_dump --format=custom --no-owner --no-acl`).
 - **Restore Drill**: Restore into a clean staging DB (or overwrite an existing populated DB) with `scripts/db-restore.sh <file.dump> "$STAGING_DATABASE_URL"`. The script enforces `--exit-on-error` and adds `--clean --if-exists` only when target objects already exist. Verify `public.schema_migrations` (`>= 17`), `public.permissions` (`>= 23` global), `public.organizations`, `pg_policies` (including `org_memberships_tenant_select` containing `auth.uid()`), `pg_constraint`, and `public.audit_logs`.
 - **Migration Rollback**: Each migration `001`–`017` has a matching `.down.sql` file executed via `npm run db:rollback` (always take a `pg_dump` backup first; never run rollback tests against production).
